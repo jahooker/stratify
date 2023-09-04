@@ -211,8 +211,8 @@ class Stratify:
             un, uc, dn, dc = self.get_model()
             # How thick is the lamella at the midpoint of our upper and lower centroids?
             c = (uc + dc) / 2
-            c2u = un * (np.dot(un, c) - np.dot(un, uc))
-            c2d = dn * (np.dot(dn, c) - np.dot(dn, dc))
+            c2u = un * np.dot(un, c - uc)
+            c2d = dn * np.dot(dn, c - dc)
             thickness = mag(c2u - c2d)
             print(f'Lamella thickness: {int(thickness)} px'
                   f' = {int(thickness * self.tomogram_angpix / 10)} nm')
@@ -234,19 +234,19 @@ class Stratify:
             x = np.full((h, w, 1), self.i)
             xyz = np.dstack((x, yz))
             un, uc, dn, dc = self.get_model()
-            du = np.dot(xyz, un.reshape(3)) - np.dot(un, uc)
-            dd = np.dot(dn, dc) - np.dot(xyz, dn.reshape(3))
-            damage = np.minimum(du, dd) * self.tomogram_angpix / 10 / 50
+            du = np.dot(xyz - uc, un)
+            dd = np.dot(dc - xyz, dn)
+            prox = np.minimum(du, dd) * self.tomogram_angpix / 10
             self.overlay.set_alpha(0.2)
-            self.overlay.set_data(1 - damage.T)
+            self.overlay.set_data(1 - prox.T / 50)
 
     def particle_surface_proximity(self, xyz):
         ''' How close (in nanometers) to the lamella surface are the particles?
         '''
         if self.uplane is None or self.dplane is None: return
         un, uc, dn, dc = self.get_model()
-        du = np.dot(un, xyz) - np.dot(un, uc)
-        dd = np.dot(dn, dc) - np.dot(dn, xyz)
+        du = np.dot(xyz.T - uc, un)
+        dd = np.dot(dc - xyz.T, dn)
         return np.minimum(du, dd) * self.tomogram_angpix / 10
 
     def onkeydown(self, event):
