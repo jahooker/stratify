@@ -35,25 +35,28 @@ class Stratify:
         self.load_data(data_fn)
         self.init_model()
         self.init_artists()
-        plt.rcParams["keymap.fullscreen"].remove('f')  # For our own use
+        # Reclaim some keys for our own use
+        plt.rcParams["keymap.fullscreen"].remove('f')  
+        plt.rcParams["keymap.xscale"].remove('k')
+        plt.rcParams["keymap.home"].remove('r')
         self.cids = [
             self.fig.canvas.mpl_connect('button_press_event', self.onclick),
             self.fig.canvas.mpl_connect('key_press_event', self.onkeydown),
         ]
         self.draw_particles(self.particles)
 
-    def load_tomogram(self, tomogram_filename: str):
-        self.tomogram = mrcfile.read(tomogram_filename)
+    def load_tomogram(self, fn: str):
+        self.tomogram = mrcfile.read(fn)
         w, h, d = self.tomogram.shape
-        with mrcfile.open(tomogram_filename) as mrc:
+        with mrcfile.open(fn) as mrc:
             cella = mrc.header.cella
             x, y, z = np.round(  np.array((cella.x, cella.y, cella.z))
                                / np.array((d, h, w)), decimals=3)
             assert x == y == z, "Tomogram pixel spacing is different in X,Y,Z!"
             self.tomogram_angpix = x
 
-    def load_data(self, data_fn: str):
-        self.data = data_fn and starfile.read(data_fn)
+    def load_data(self, fn: str):
+        self.data = fn and starfile.read(fn)
         self.particles = self.data and self.data['particles']
         if self.particles is not None:
             if 'rlnMicrographName' not in self.particles:
@@ -140,11 +143,8 @@ class Stratify:
 
         if self.uplane is not None and self.dplane is not None:
             # Colour scatter points
-            damage = self.particle_surface_proximity(xyz)
-            self.scatter.set_color(self.cmap(1 - damage))
-
-    def reorder(self, v):
-        return v[[2,0,1]]
+            prox = self.particle_surface_proximity(xyz)
+            self.scatter.set_color(self.cmap(1 - prox / 50))
 
     def onclick(self, event):
         p = event.xdata, event.ydata
@@ -212,9 +212,7 @@ class Stratify:
             if b is not None:
                 print(f'Bottom surface of lamella is tilted by {np.degrees(b):.1f}°')
         if a is not None and b is not None:
-            un, (uc,) = self.uplane
-            dn, (dc,) = self.dplane
-            un, uc, dn, dc = map(self.reorder, (un, uc, dn, dc))
+            un, uc, dn, dc = self.get_model()
             # How thick is the lamella at the midpoint of our upper and lower centroids?
             c = (uc + dc) / 2
             c2u = un * (np.dot(un, c) - np.dot(un, uc))
@@ -222,6 +220,11 @@ class Stratify:
             thickness = mag(c2u - c2d)
             print(f'Lamella thickness: {int(thickness)} px'
                   f' = {int(thickness * self.tomogram_angpix / 10)} nm')
+
+    def get_model(self):
+        un, (uc,) = self.uplane
+        dn, (dc,) = self.dplane
+        return map(lambda v: v[[2,0,1]], (un, uc, dn, dc))
 
     def draw_model(self):
         self.setuline()
@@ -234,9 +237,7 @@ class Stratify:
             yz = np.array(np.meshgrid(np.arange(h), np.arange(w))).T
             x = np.full((h, w, 1), self.i)
             xyz = np.dstack((x, yz))
-            un, (uc,) = self.uplane
-            dn, (dc,) = self.dplane
-            un, uc, dn, dc = map(self.reorder, (un, uc, dn, dc))
+            un, uc, dn, dc = self.get_model()
             du = np.dot(xyz, un.reshape(3)) - np.dot(un, uc)
             dd = np.dot(dn, dc) - np.dot(xyz, dn.reshape(3))
             damage = np.minimum(du, dd) * self.tomogram_angpix / 10 / 50
@@ -244,27 +245,27 @@ class Stratify:
             self.overlay.set_data(1 - damage.T)
 
     def particle_surface_proximity(self, xyz):
+        ''' How close (in nanometers) to the lamella surface are the particles?
+        '''
         if self.uplane is None or self.dplane is None: return
-        un, (uc,) = self.uplane
-        dn, (dc,) = self.dplane
-        un, uc, dn, dc = map(self.reorder, (un, uc, dn, dc))
+        un, uc, dn, dc = self.get_model()
         du = np.dot(un, xyz) - np.dot(un, uc)
         dd = np.dot(dn, dc) - np.dot(dn, xyz)
-        return np.minimum(du, dd) * self.tomogram_angpix / 10 / 50
+        return np.minimum(du, dd) * self.tomogram_angpix / 10
 
     def onkeydown(self, event):
         # NOTE Don't clobber default keypress callbacks!
         # https://matplotlib.org/stable/users/explain/interactive.html#navigation-keyboard-shortcuts
         match event.key:
-            case 'up' | 'pageup':
+            case 'up' | 'pageup' | 'k':
                 self.changeslice(self.i + self.istep)
                 self.draw_model()
                 self.draw_particles(self.particles)
-            case 'down' | 'pagedown':
+            case 'down' | 'pagedown' | 'j':
                 self.changeslice(self.i - self.istep)
                 self.draw_model()
                 self.draw_particles(self.particles)
-            case 'u':  # Update model
+            case 'r':  # Reload model
                 self.update_model()
                 self.draw_model()
                 self.print_model()
