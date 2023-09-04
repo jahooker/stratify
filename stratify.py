@@ -111,13 +111,9 @@ class Stratify:
         assert xyz.shape == (3, N)
         return xyz
 
-    def setuline(self):
-        xy = self.upoints[self.i] if self.i in self.upoints else []
-        self.uline.set_data([x for x, y in xy], [y for x, y in xy])
-
-    def setdline(self):
-        xy = self.dpoints[self.i] if self.i in self.dpoints else []
-        self.dline.set_data([x for x, y in xy], [y for x, y in xy])
+    def draw_points(self, points, artist):
+        xy = np.array(points.get(self.i, []))
+        artist.set_data([x for x, y in xy], [y for x, y in xy])
 
     def draw_particles(self, particles, *, DEBUG=False):
         if DEBUG:
@@ -153,13 +149,13 @@ class Stratify:
                 self.upoints[self.i].append(p)
             else:
                 self.upoints[self.i] = [p]
-            self.setuline()
+            self.draw_points(self.upoints, self.uline)
         if event.button == RMB:
             if self.i in self.dpoints:
                 self.dpoints[self.i].append(p)
             else:
                 self.dpoints[self.i] = [p]
-            self.setdline()
+            self.draw_points(self.dpoints, self.dline)
 
     def changeslice(self, newi: int):
         w, h, d = self.tomogram.shape
@@ -227,8 +223,8 @@ class Stratify:
         return map(lambda v: v[[2,0,1]], (un, uc, dn, dc))
 
     def draw_model(self):
-        self.setuline()
-        self.setdline()
+        self.draw_points(self.upoints, self.uline)
+        self.draw_points(self.dpoints, self.dline)
         self.draw_plane_intersection(self.uplane, self.uplane_line)
         self.draw_plane_intersection(self.dplane, self.dplane_line)
         w, h, d = self.tomogram.shape
