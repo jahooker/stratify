@@ -1,4 +1,4 @@
-#!/lmb/home/jhooker/anaconda3/bin/python
+#!/lmb/home/jhooker/anaconda3/envs/stratify/bin/python
 import os
 import sys
 import matplotlib as mpl
@@ -6,8 +6,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import mrcfile
 import starfile
-
-cmap = plt.get_cmap('viridis')  # Colormap for FIB damage
 
 LMB = mpl.backend_bases.MouseButton(1)
 RMB = mpl.backend_bases.MouseButton(3)
@@ -22,181 +20,241 @@ def fix_particles(df):
     df['rlnMicrographName'] = df['rlnImageName'].apply(f)
 
 def normalised(v: np.ndarray) -> np.ndarray:
-    return v / np.sqrt(np.sum(v ** 2))
+    return v / mag(v)
 
-def lamella(tomogram_filename, data_fn):
-    tn, ext = os.path.splitext(os.path.basename(tomogram_filename))
-    tomogram = mrcfile.read(tomogram_filename)
-    data = data_fn and starfile.read(data_fn)
-    particles = data and data['particles']
-    if particles is not None:
-        if 'rlnMicrographName' not in particles:
-            fix_particles(particles)
-        these = particles['rlnMicrographName'] == tn
-        particles = particles[these]
-    w, h, d = tomogram.shape
-    with mrcfile.open(tomogram_filename) as mrc:
-        cella = mrc.header.cella
-        x, y, z = np.round(  np.array((cella.x, cella.y, cella.z))
-                           / np.array((d, h, w)), decimals=3)
-        assert x == y == z, "Tomogram pixel spacing is different in X,Y,Z!"
-        tomogram_angpix = x
-    scale = 1 if data is None else \
-        float(data['optics']['rlnImagePixelSize'] / tomogram_angpix)
-    i = d // 2 // 10 * 10
-    fig, ax = plt.subplots(figsize=(8, 8 * w / h))
-    artist = ax.imshow(tomogram[:,:,i], cmap='gray')
-    overlay = ax.imshow(np.zeros((w, h)), cmap=cmap, alpha=0, vmin=0, vmax=1)
-    uline, = ax.plot([], [], marker='^', linestyle='', color=cmap(1.))
-    dline, = ax.plot([], [], marker='v', linestyle='', color=cmap(1.))
-    uplane_line, = ax.plot([], [], linestyle='-', color=cmap(1.))
-    dplane_line, = ax.plot([], [], linestyle='-', color=cmap(1.))
-    scatter = ax.scatter([], [], marker='o', color='orange', linewidths=0)
-    uplane = None
-    dplane = None
+def mag(v):
+    return np.sqrt(np.sum(v ** 2))
 
-    upoints = {}
-    dpoints = {}
+class Stratify:
 
-    def default_model():
-        uplane = np.array([0, 1, 0]), np.array([[h/2,   w/3, d/2]])
-        dplane = np.array([0, 1, 0]), np.array([[h/2, 2*w/3, d/2]])
+    cmap = plt.get_cmap('viridis')  # Colormap for FIB damage
+
+    def __init__(self, tomogram_filename: str, data_fn: str):
+        self.tn, ext = os.path.splitext(os.path.basename(tomogram_filename))
+        self.load_tomogram(tomogram_filename)
+        self.load_data(data_fn)
+        self.init_model()
+        self.init_artists()
+        self.fig.canvas.mpl_disconnect(2)  # Disable default keypress callback
+        self.cids = [
+            self.fig.canvas.mpl_connect('button_press_event', self.onclick),
+            self.fig.canvas.mpl_connect('key_press_event', self.onkeydown),
+        ]
+        self.draw_particles(self.particles)
+
+    def load_tomogram(self, tomogram_filename: str):
+        self.tomogram = mrcfile.read(tomogram_filename)
+        w, h, d = self.tomogram.shape
+        with mrcfile.open(tomogram_filename) as mrc:
+            cella = mrc.header.cella
+            x, y, z = np.round(  np.array((cella.x, cella.y, cella.z))
+                               / np.array((d, h, w)), decimals=3)
+            assert x == y == z, "Tomogram pixel spacing is different in X,Y,Z!"
+            self.tomogram_angpix = x
+
+    def load_data(self, data_fn: str):
+        self.data = data_fn and starfile.read(data_fn)
+        self.particles = self.data and self.data['particles']
+        if self.particles is not None:
+            if 'rlnMicrographName' not in self.particles:
+                fix_particles(self.particles)
+            these = self.particles['rlnMicrographName'] == self.tn
+            self.particles = self.particles[these]
+
+    def init_artists(self):
+        w, h, d = self.tomogram.shape
+        self.istep = 10
+        self.i = d // 2 // self.istep * self.istep  # Center to the nearest step
+        self.fig, self.ax = plt.subplots(figsize=(8, 8 * w / h))
+        self.artist = self.ax.imshow(self.tomogram[:,:,self.i], cmap='gray')
+        self.overlay = self.ax.imshow(np.zeros((w, h)), cmap=self.cmap, alpha=0, vmin=0, vmax=1)
+        self.uline, = self.ax.plot([], [], marker='^', linestyle='', color=self.cmap(1.))
+        self.dline, = self.ax.plot([], [], marker='v', linestyle='', color=self.cmap(1.))
+        self.uplane_line, = self.ax.plot([], [], linestyle='-', color=self.cmap(1.))
+        self.dplane_line, = self.ax.plot([], [], linestyle='-', color=self.cmap(1.))
+        self.scatter = self.ax.scatter([], [], marker='o', color='white', linewidths=0)
+
+    def init_model(self):
+        self.scale, = (1,) if self.data is None else \
+            self.data['optics']['rlnImagePixelSize'] / self.tomogram_angpix
+        self.uplane = None
+        self.dplane = None
+        self.upoints = {}
+        self.dpoints = {}
+        self.model_is_flat = False
+
+    def default_model(self):
+        w, h, d = self.tomogram.shape
+        uplane = np.array((0, 1, 0)), np.array([(h/2,   w/3, d/2)])
+        dplane = np.array((0, 1, 0)), np.array([(h/2, 2*w/3, d/2)])
         return uplane, dplane
 
-    def setuline():
-        xy = upoints[i] if i in upoints else []
-        uline.set_data([x for x, y in xy], [y for x, y in xy])
+    def setuline(self):
+        xy = self.upoints[self.i] if self.i in self.upoints else []
+        self.uline.set_data([x for x, y in xy], [y for x, y in xy])
 
-    def setdline():
-        xy = dpoints[i] if i in dpoints else []
-        dline.set_data([x for x, y in xy], [y for x, y in xy])
+    def setdline(self):
+        xy = self.dpoints[self.i] if self.i in self.dpoints else []
+        self.dline.set_data([x for x, y in xy], [y for x, y in xy])
 
-    def draw_particles(particles, *, DEBUG=False):
+    def draw_particles(self, particles, *, DEBUG=False):
         if particles is None: return
 
+        w, h, d = self.tomogram.shape
         # Position scatter points
         if not DEBUG:
             # Show all particles within 5 pixels of this slice
-            these = np.abs(particles['rlnCoordinateX'] * scale - i) <= 5
+            these = np.abs(particles['rlnCoordinateX'] * self.scale - self.i) <= 5
             these_particles = particles[these]
             N = len(these_particles)
-            print(f'{N} particles within 5 pixels of slice {i}')
+            print(f'{N} particles within 5 pixels of slice {self.i}')
             xyz = np.array((these_particles['rlnCoordinateX'],
                             these_particles['rlnCoordinateY'],
-                            these_particles['rlnCoordinateZ'])) * scale
+                            these_particles['rlnCoordinateZ'])) * self.scale
             assert xyz.shape == (3, N)
-            scatter.set_offsets(xyz[[1,2],:].T)
+            self.scatter.set_offsets(xyz[[1,2],:].T)
         else:
             step = 25
             y = np.arange(0, h + 1, step)
             z = np.arange(0, w + 1, step)
             yz = np.array(np.meshgrid(y, z)).T
-            x = np.full((len(y), len(z), 1), i)
+            x = np.full((len(y), len(z), 1), self.i)
             xyz = np.dstack((x, yz)).T.reshape(3, -1)
             assert xyz.shape == (3, x.size)
-            scatter.set_alpha(0.5)
-            scatter.set_offsets(xyz[[1,2],:].T)
+            self.scatter.set_alpha(0.5)
+            self.scatter.set_offsets(xyz[[1,2],:].T)
             # scatter.set_color(cmap(xyz[1] / h))  # Colour by y
             # scatter.set_color(cmap(xyz[2] / w))  # Colour by z
 
-        nonlocal uplane, dplane
-        if uplane is None and dplane is None:
-            uplane, dplane = default_model()
-        if uplane is not None and dplane is not None:
+        if self.uplane is not None and self.dplane is not None:
             # Colour scatter points
-            un, (uc,) = uplane
-            dn, (dc,) = dplane
-            reorder = [2,0,1]
-            un, uc, dn, dc = un[reorder], uc[reorder], dn[reorder], dc[reorder]
-            n = normalised(un + dn)  # Combine top and bottom normals
+            un, (uc,) = self.uplane
+            dn, (dc,) = self.dplane
+            un, uc, dn, dc = map(self.reorder, (un, uc, dn, dc))
 
             # Color particles
-            du = np.dot(n, xyz) - np.dot(n, uc)
-            dd = np.dot(n, dc) - np.dot(n, xyz)
-            thick = np.abs(np.dot(n, dc) - np.dot(n, uc))
-            print(f'Lamella thickness: {int(thick)} px'
-                  f' = {int(thick * tomogram_angpix / 10)} nm')
-            damage = np.minimum(du, dd) * tomogram_angpix / 10 / 50
-            scatter.set_color(cmap(1 - damage))
+            du = np.dot(un, xyz) - np.dot(un, uc)
+            dd = np.dot(dn, dc) - np.dot(dn, xyz)
+            # How thick is the lamella at the midpoint of our upper and lower centroids?
+            c = (uc + dc) / 2
+            c2u = normalised(un) * (np.dot(un, c) - np.dot(un, uc))
+            c2d = normalised(dn) * (np.dot(dn, c) - np.dot(dn, dc))
+            thickness = mag(c2u - c2d)
+            print(f'Lamella thickness: {int(thickness)} px'
+                  f' = {int(thickness * self.tomogram_angpix / 10)} nm')
+            damage = np.minimum(du, dd) * self.tomogram_angpix / 10 / 50
+            self.scatter.set_color(self.cmap(1 - damage))
 
-            # Color overlay
-            yz = np.array(np.meshgrid(np.arange(h), np.arange(w))).T
-            x = np.full((h, w, 1), i)
-            xyz = np.dstack((x, yz))
-            xyzn = np.dot(xyz, n.reshape(3))
-            du = xyzn - np.dot(n, uc)
-            dd = np.dot(n, dc) - xyzn
-            damage = np.minimum(du, dd) * tomogram_angpix / 10 / 50
-            overlay.set_alpha(0.2)
-            overlay.set_data(1 - damage.T)
+    def reorder(self, v):
+        return v[[2,0,1]]
 
-    def onclick(event):
+    def onclick(self, event):
         p = event.xdata, event.ydata
         if event.button == LMB:
-            if i in upoints:
-                upoints[i].append(p)
+            if self.i in self.upoints:
+                self.upoints[self.i].append(p)
             else:
-                upoints[i] = [p]
-            setuline()
+                self.upoints[self.i] = [p]
+            self.setuline()
         if event.button == RMB:
-            if i in dpoints:
-                dpoints[i].append(p)
+            if self.i in self.dpoints:
+                self.dpoints[self.i].append(p)
             else:
-                dpoints[i] = [p]
-            setdline()
+                self.dpoints[self.i] = [p]
+            self.setdline()
 
-    def changeslice(newi):
-        nonlocal i, uplane, dplane
-        if not (0 <= newi < tomogram.shape[-1]): return
-        i = newi
-        artist.set_data(tomogram[:,:,i])
-        vc = determine_lamella_tilt(upoints)
-        draw_plane_intersection(vc, uplane_line)
-        uplane = vc
-        vc = determine_lamella_tilt(dpoints)
-        draw_plane_intersection(vc, dplane_line)
-        dplane = vc
-        print(f'Slice {i}/{tomogram.shape[-1]}')
+    def changeslice(self, newi):
+        w, h, d = self.tomogram.shape
+        if not 0 <= newi < d: return
+        self.i = newi
+        self.artist.set_data(self.tomogram[:,:,self.i])
+        print(f'Slice {self.i}/{d}')
+        self.draw_model()
 
-    def flatten_model():
-        if uplane is not None and dplane is not None:
-            pass
+    def flatten_model(self):
+        self.model_is_flat = True
+        if self.uplane is None or self.dplane is None: return
+        un, (uc,) = self.uplane
+        dn, (dc,) = self.dplane
+        n = normalised(un + dn)  # Combine top and bottom normals
+        self.uplane = n, (uc,)
+        self.dplane = n, (dc,)
 
-    def onkeydown(event):
-        nonlocal i
-        if event.key == 'up':
-            changeslice(i + 10)
-        if event.key == 'down':
-            changeslice(i - 10)
-        if event.key == 'f':
-            flatten_model()
-        setuline()
-        setdline()
-        draw_particles(particles)
-        if event.key == 'u':  # Update model
-            vc = determine_lamella_tilt(upoints)
-            draw_plane_intersection(vc, uplane_line)
-            if vc is not None:
-                v, c = vc
-                costheta = np.dot(v, np.array((0, 1, 0)))
-                theta = np.arccos(np.abs(costheta))
-                print(f'Top surface of lamella is tilted by {np.degrees(theta):.1f}°')
-            vc = determine_lamella_tilt(dpoints)
-            draw_plane_intersection(vc, dplane_line)
-            if vc is not None:
-                v, c = vc
-                costheta = np.dot(v, np.array((0, 1, 0)))
-                theta = np.arccos(np.abs(costheta))
-                print(f'Bottom surface of lamella is tilted by {np.degrees(theta):.1f}°')
+    def unflatten_model(self):
+        self.model_is_flat = False
+        self.update_model()
+        # Rather than recalculate the model,
+        # it would be cheaper to simply recall it from before we flattened it.
 
-    def draw_plane_intersection(vc, artist):
+    def update_model(self):
+        # if self.uplane is None and self.dplane is None:
+        #     self.uplane, self.dplane = self.default_model()
+        self.uplane = self.determine_lamella_tilt(self.upoints)
+        self.dplane = self.determine_lamella_tilt(self.dpoints)
+        if self.model_is_flat:
+            self.flatten_model()
+        self.draw_plane_intersection(self.uplane, self.uplane_line)
+        self.draw_plane_intersection(self.dplane, self.dplane_line)
+        if self.uplane is not None:
+            v, c = self.uplane
+            costheta = np.dot(v, np.array((0, 1, 0)))
+            theta = np.arccos(np.abs(costheta))
+            print(f'Top surface of lamella is tilted by {np.degrees(theta):.1f}°')
+        if self.dplane is not None:
+            v, c = self.dplane
+            costheta = np.dot(v, np.array((0, 1, 0)))
+            theta = np.arccos(np.abs(costheta))
+            print(f'Bottom surface of lamella is tilted by {np.degrees(theta):.1f}°')
+
+    def draw_model(self):
+        self.setuline()
+        self.setdline()
+        self.draw_plane_intersection(self.uplane, self.uplane_line)
+        self.draw_plane_intersection(self.dplane, self.dplane_line)
+        w, h, d = self.tomogram.shape
+        # Color overlay
+        if self.uplane is not None and self.dplane is not None:
+            yz = np.array(np.meshgrid(np.arange(h), np.arange(w))).T
+            x = np.full((h, w, 1), self.i)
+            xyz = np.dstack((x, yz))
+            un, (uc,) = self.uplane
+            dn, (dc,) = self.dplane
+            un, uc, dn, dc = map(self.reorder, (un, uc, dn, dc))
+            du = np.dot(xyz, un.reshape(3)) - np.dot(un, uc)
+            dd = np.dot(dn, dc) - np.dot(xyz, dn.reshape(3))
+            damage = np.minimum(du, dd) * self.tomogram_angpix / 10 / 50
+            self.overlay.set_alpha(0.2)
+            self.overlay.set_data(1 - damage.T)
+
+    def onkeydown(self, event):
+        match event.key:
+            case 'up' | 'pageup':
+                self.changeslice(self.i + self.istep)
+                self.draw_model()
+                self.draw_particles(self.particles)
+            case 'down' | 'pagedown':
+                self.changeslice(self.i - self.istep)
+                self.draw_model()
+                self.draw_particles(self.particles)
+            case 'r':  # Flatten model
+                if not self.model_is_flat:
+                    self.flatten_model()
+                else:
+                    self.unflatten_model()
+                self.draw_model()
+                self.draw_particles(self.particles)
+            case 'u':  # Update model
+                self.update_model()
+                self.draw_model()
+                self.draw_particles(self.particles)
+
+    def draw_plane_intersection(self, vc, artist):
         # https://en.wikipedia.org/wiki/Plane–plane_intersection
-        nonlocal i
         if vc is None: return
-        v, c = vc
+        v, (c,) = vc
         u = np.array((0, 0, 1))
         uxv = np.cross(u, v)
-        h1 = i
+        h1 = self.i
         h2 = np.dot(v, c.T)
         uv = np.dot(u, v)
         c1 = (h1 - h2 * uv) / (1 - uv ** 2)
@@ -205,11 +263,7 @@ def lamella(tomogram_filename, data_fn):
         r = c1 * u + c2 * v + l * uxv
         artist.set_data(r[:,0], r[:,1])
 
-    cids = [
-        fig.canvas.mpl_connect('button_press_event', onclick),
-        fig.canvas.mpl_connect('key_press_event', onkeydown),
-    ]
-
+    @staticmethod
     def determine_lamella_tilt(points: dict):
         xyz = []
         for z, points2d in points.items():
@@ -226,14 +280,15 @@ def lamella(tomogram_filename, data_fn):
         normal *= np.sign(np.dot(normal, np.array((0, 1, 0))))
         return normal, centroid.T
 
-    plt.ion()
-    plt.show(block=True)
+    def execute(self):
+        plt.ion()
+        plt.show(block=True)
 
 
 def cell(tomogram_filename):
     tomogram = mrcfile.read(tomogram_filename)
     w, h, d = tomogram.shape
-    fig, ax = plt.subplots(figsize=(8, 8 * h / d))
+    fig, ax = plt.subplots(figsize=(12, 12 * h / d))
     i = w // 2 // 10 * 10
     artist = ax.imshow(tomogram[i,:,:], cmap='gray')
 
@@ -266,9 +321,9 @@ def cell(tomogram_filename):
         A = np.hstack([X**2, X * Y, Y**2, X, Y])
         b = np.ones_like(X)
         soln = np.linalg.lstsq(A, b, rcond=None)[0].squeeze()
+        # Ellipse equation: A X^2 + B XY + C Y^2 + D X + E Y = F
         A, B, C, D, E = soln
         F = -1
-        print('The ellipse is given by {0:.3}x^2 + {1:.3}xy+{2:.3}y^2+{3:.3}x+{4:.3}y = 1'.format(*soln))
         B2m4AC = B ** 2 - 4 * A * C
         xo, yo = ((2 * C * D - B * E) / B2m4AC,
                   (2 * A * E - B * D) / B2m4AC)
@@ -287,7 +342,6 @@ def cell(tomogram_filename):
                              np.linspace(0, h, 100))
         coeffs = np.array([xx ** 2, xx * yy, yy ** 2, xx, yy])
         zz = np.tensordot(soln, coeffs, axes=(0, 0))
-        # ax.contour(xx, yy, zz, levels=[1], colors=('r'), linewidths=2)
         t = np.linspace(0, 2 * np.pi, 100)
         theta = -np.arctan(B / (C - A - np.sqrt((A - C) ** 2 + B ** 2)))
         print(f'theta = {np.degrees(theta)}°')
@@ -340,7 +394,7 @@ def stratify_particles(n, t, b):
 
 
 if '--lamella' in sys.argv:
-    lamella(tomogram_filename, data_fn)
+    routine = Stratify(tomogram_filename, data_fn)
+    routine.execute()
 if '--cell' in sys.argv:
     cell(tomogram_filename)
-
