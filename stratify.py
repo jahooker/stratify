@@ -60,6 +60,13 @@ class Stratify:
                 fix_particles(self.particles)
             these = self.particles['rlnMicrographName'] == self.tn
             self.particles = self.particles[these]
+        self.scale = 1
+        if self.data is not None:
+            def get_pixel_size(og):
+                this = self.data['optics']['rlnOpticsGroup'] == og
+                return self.data['optics']['rlnImagePixelSize'][this].values[0]
+            self.scale = self.particles['rlnOpticsGroup'] \
+                .apply(get_pixel_size).to_numpy() / self.tomogram_angpix
 
     def init_artists(self):
         w, h, d = self.tomogram.shape
@@ -77,9 +84,6 @@ class Stratify:
         self.scatter = self.ax.scatter([], [], marker='o', color='white', linewidths=0)
 
     def init_model(self):
-        # FIXME Do not assume that there is just one optics group!
-        self.scale, = (1,) if self.data is None else \
-            self.data['optics']['rlnImagePixelSize'] / self.tomogram_angpix
         self.uplane = None
         self.dplane = None
         self.upoints = {}
@@ -127,7 +131,7 @@ class Stratify:
             print(f'{N} particles within {near} px of slice {self.i}')
             xyz = np.array((these_particles['rlnCoordinateX'],
                             these_particles['rlnCoordinateY'],
-                            these_particles['rlnCoordinateZ'])) * self.scale
+                            these_particles['rlnCoordinateZ'])) * self.scale[these]
             assert xyz.shape == (3, N)
             self.scatter.set_offsets(xyz[[1,2],:].T)
 
