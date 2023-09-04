@@ -35,7 +35,7 @@ class Stratify:
         self.load_data(data_fn)
         self.init_model()
         self.init_artists()
-        self.fig.canvas.mpl_disconnect(2)  # Disable default keypress callback
+        plt.rcParams["keymap.fullscreen"].remove('f')  # For our own use
         self.cids = [
             self.fig.canvas.mpl_connect('button_press_event', self.onclick),
             self.fig.canvas.mpl_connect('key_press_event', self.onkeydown),
@@ -65,16 +65,19 @@ class Stratify:
         w, h, d = self.tomogram.shape
         self.istep = 10
         self.i = d // 2 // self.istep * self.istep  # Center to the nearest step
-        self.fig, self.ax = plt.subplots(figsize=(8, 8 * w / h))
+        self.fig = plt.figure(self.tn, figsize=(8, 8 * w / h))
+        self.ax = self.fig.gca()
         self.artist = self.ax.imshow(self.tomogram[:,:,self.i], cmap='gray')
         self.overlay = self.ax.imshow(np.zeros((w, h)), cmap=self.cmap, alpha=0, vmin=0, vmax=1)
-        self.uline, = self.ax.plot([], [], marker='^', linestyle='', color=self.cmap(1.))
-        self.dline, = self.ax.plot([], [], marker='v', linestyle='', color=self.cmap(1.))
-        self.uplane_line, = self.ax.plot([], [], linestyle='-', color=self.cmap(1.))
-        self.dplane_line, = self.ax.plot([], [], linestyle='-', color=self.cmap(1.))
+        hi = self.cmap(1.)
+        self.uline,       = self.ax.plot([], [], marker='^', linestyle='',  color=hi)
+        self.dline,       = self.ax.plot([], [], marker='v', linestyle='',  color=hi)
+        self.uplane_line, self.dplane_line = self.ax.plot([], [], [], [],
+                                                          linestyle='-', color=hi)
         self.scatter = self.ax.scatter([], [], marker='o', color='white', linewidths=0)
 
     def init_model(self):
+        # FIXME Do not assume that there is just one optics group!
         self.scale, = (1,) if self.data is None else \
             self.data['optics']['rlnImagePixelSize'] / self.tomogram_angpix
         self.uplane = None
@@ -89,6 +92,18 @@ class Stratify:
         dplane = np.array((0, 1, 0)), np.array([(h/2, 2*w/3, d/2)])
         return uplane, dplane
 
+    def default_particles(self):
+        w, h, d = self.tomogram.shape
+        step = 25
+        y = np.arange(0, h + 1, step)
+        z = np.arange(0, w + 1, step)
+        yz = np.array(np.meshgrid(y, z)).T
+        x = np.full((len(y), len(z), 1), self.i)
+        xyz = np.dstack((x, yz)).T.reshape(3, -1)
+        N = len(y) * len(z)
+        assert xyz.shape == (3, N)
+        return xyz
+
     def setuline(self):
         xy = self.upoints[self.i] if self.i in self.upoints else []
         self.uline.set_data([x for x, y in xy], [y for x, y in xy])
@@ -98,51 +113,30 @@ class Stratify:
         self.dline.set_data([x for x, y in xy], [y for x, y in xy])
 
     def draw_particles(self, particles, *, DEBUG=False):
-        if particles is None: return
-
-        w, h, d = self.tomogram.shape
-        # Position scatter points
-        if not DEBUG:
-            # Show all particles within 5 pixels of this slice
-            these = np.abs(particles['rlnCoordinateX'] * self.scale - self.i) <= 5
+        if DEBUG:
+            self.scatter.set_alpha(0.5)
+            xyz = self.default_particles()
+        elif particles is None:
+            return
+        else:
+            # Show all particles within half a step of this slice
+            near = self.istep // 2
+            these = np.abs(particles['rlnCoordinateX'] * self.scale - self.i) <= near
             these_particles = particles[these]
             N = len(these_particles)
-            print(f'{N} particles within 5 pixels of slice {self.i}')
+            print(f'{N} particles within {near} px of slice {self.i}')
             xyz = np.array((these_particles['rlnCoordinateX'],
                             these_particles['rlnCoordinateY'],
                             these_particles['rlnCoordinateZ'])) * self.scale
             assert xyz.shape == (3, N)
             self.scatter.set_offsets(xyz[[1,2],:].T)
-        else:
-            step = 25
-            y = np.arange(0, h + 1, step)
-            z = np.arange(0, w + 1, step)
-            yz = np.array(np.meshgrid(y, z)).T
-            x = np.full((len(y), len(z), 1), self.i)
-            xyz = np.dstack((x, yz)).T.reshape(3, -1)
-            assert xyz.shape == (3, x.size)
-            self.scatter.set_alpha(0.5)
-            self.scatter.set_offsets(xyz[[1,2],:].T)
-            # scatter.set_color(cmap(xyz[1] / h))  # Colour by y
-            # scatter.set_color(cmap(xyz[2] / w))  # Colour by z
+
+        # Position scatter points
+        self.scatter.set_offsets(xyz[[1,2],:].T)
 
         if self.uplane is not None and self.dplane is not None:
             # Colour scatter points
-            un, (uc,) = self.uplane
-            dn, (dc,) = self.dplane
-            un, uc, dn, dc = map(self.reorder, (un, uc, dn, dc))
-
-            # Color particles
-            du = np.dot(un, xyz) - np.dot(un, uc)
-            dd = np.dot(dn, dc) - np.dot(dn, xyz)
-            # How thick is the lamella at the midpoint of our upper and lower centroids?
-            c = (uc + dc) / 2
-            c2u = normalised(un) * (np.dot(un, c) - np.dot(un, uc))
-            c2d = normalised(dn) * (np.dot(dn, c) - np.dot(dn, dc))
-            thickness = mag(c2u - c2d)
-            print(f'Lamella thickness: {int(thickness)} px'
-                  f' = {int(thickness * self.tomogram_angpix / 10)} nm')
-            damage = np.minimum(du, dd) * self.tomogram_angpix / 10 / 50
+            damage = self.particle_surface_proximity(xyz)
             self.scatter.set_color(self.cmap(1 - damage))
 
     def reorder(self, v):
@@ -163,7 +157,7 @@ class Stratify:
                 self.dpoints[self.i] = [p]
             self.setdline()
 
-    def changeslice(self, newi):
+    def changeslice(self, newi: int):
         w, h, d = self.tomogram.shape
         if not 0 <= newi < d: return
         self.i = newi
@@ -176,7 +170,7 @@ class Stratify:
         if self.uplane is None or self.dplane is None: return
         un, (uc,) = self.uplane
         dn, (dc,) = self.dplane
-        n = normalised(un + dn)  # Combine top and bottom normals
+        n = (un + dn) / 2  # Combine top and bottom normals
         self.uplane = n, (uc,)
         self.dplane = n, (dc,)
 
@@ -189,22 +183,41 @@ class Stratify:
     def update_model(self):
         # if self.uplane is None and self.dplane is None:
         #     self.uplane, self.dplane = self.default_model()
-        self.uplane = self.determine_lamella_tilt(self.upoints)
-        self.dplane = self.determine_lamella_tilt(self.dpoints)
+        self.uplane = self.fit_plane(self.upoints)
+        self.dplane = self.fit_plane(self.dpoints)
         if self.model_is_flat:
             self.flatten_model()
         self.draw_plane_intersection(self.uplane, self.uplane_line)
         self.draw_plane_intersection(self.dplane, self.dplane_line)
-        if self.uplane is not None:
-            v, c = self.uplane
-            costheta = np.dot(v, np.array((0, 1, 0)))
-            theta = np.arccos(np.abs(costheta))
-            print(f'Top surface of lamella is tilted by {np.degrees(theta):.1f}°')
-        if self.dplane is not None:
-            v, c = self.dplane
-            costheta = np.dot(v, np.array((0, 1, 0)))
-            theta = np.arccos(np.abs(costheta))
-            print(f'Bottom surface of lamella is tilted by {np.degrees(theta):.1f}°')
+
+    @staticmethod
+    def tilt(plane):
+        if plane is not None:
+            v, _ = plane
+            return np.arccos(np.abs(np.dot(v, np.array((0, 1, 0)))))
+
+    def print_model(self):
+        a, b = self.tilt(self.uplane), self.tilt(self.dplane)
+        if a is None and b is None: return
+        if self.model_is_flat and a is not None and b is not None:
+            assert a == b, "Top and bottom planes should be parallel, but aren't!"
+            print(f'Lamella is tilted by {np.degrees(a):.1f}°')
+        else:
+            if a is not None:
+                print(f'Top surface of lamella is tilted by {np.degrees(a):.1f}°')
+            if b is not None:
+                print(f'Bottom surface of lamella is tilted by {np.degrees(b):.1f}°')
+        if a is not None and b is not None:
+            un, (uc,) = self.uplane
+            dn, (dc,) = self.dplane
+            un, uc, dn, dc = map(self.reorder, (un, uc, dn, dc))
+            # How thick is the lamella at the midpoint of our upper and lower centroids?
+            c = (uc + dc) / 2
+            c2u = un * (np.dot(un, c) - np.dot(un, uc))
+            c2d = dn * (np.dot(dn, c) - np.dot(dn, dc))
+            thickness = mag(c2u - c2d)
+            print(f'Lamella thickness: {int(thickness)} px'
+                  f' = {int(thickness * self.tomogram_angpix / 10)} nm')
 
     def draw_model(self):
         self.setuline()
@@ -226,7 +239,18 @@ class Stratify:
             self.overlay.set_alpha(0.2)
             self.overlay.set_data(1 - damage.T)
 
+    def particle_surface_proximity(self, xyz):
+        if self.uplane is None or self.dplane is None: return
+        un, (uc,) = self.uplane
+        dn, (dc,) = self.dplane
+        un, uc, dn, dc = map(self.reorder, (un, uc, dn, dc))
+        du = np.dot(un, xyz) - np.dot(un, uc)
+        dd = np.dot(dn, dc) - np.dot(dn, xyz)
+        return np.minimum(du, dd) * self.tomogram_angpix / 10 / 50
+
     def onkeydown(self, event):
+        # NOTE Don't clobber default keypress callbacks!
+        # https://matplotlib.org/stable/users/explain/interactive.html#navigation-keyboard-shortcuts
         match event.key:
             case 'up' | 'pageup':
                 self.changeslice(self.i + self.istep)
@@ -236,17 +260,27 @@ class Stratify:
                 self.changeslice(self.i - self.istep)
                 self.draw_model()
                 self.draw_particles(self.particles)
-            case 'r':  # Flatten model
-                if not self.model_is_flat:
-                    self.flatten_model()
-                else:
-                    self.unflatten_model()
-                self.draw_model()
-                self.draw_particles(self.particles)
             case 'u':  # Update model
                 self.update_model()
                 self.draw_model()
+                self.print_model()
                 self.draw_particles(self.particles)
+            case 'f':  # Flatten model
+                if not self.model_is_flat:
+                    self.flatten_model()
+                    print('Model flattened.')
+                else:
+                    self.unflatten_model()
+                    print('Model unflattened.')
+                self.draw_model()
+                self.print_model()
+                self.draw_particles(self.particles)
+            case '0':
+                # TODO Display histogram of particle proximity to surface
+                fig, ax = plt.subplots(1, 1)
+                N = len(self.particles)
+                ax.hist(self.particles['rlnCoordinateZ'], bins=N // 25)
+                plt.show()
 
     def draw_plane_intersection(self, vc, artist):
         # https://en.wikipedia.org/wiki/Plane–plane_intersection
@@ -264,7 +298,7 @@ class Stratify:
         artist.set_data(r[:,0], r[:,1])
 
     @staticmethod
-    def determine_lamella_tilt(points: dict):
+    def fit_plane(points: dict):
         xyz = []
         for z, points2d in points.items():
             xyz.extend((x, y, z) for x, y in points2d)
@@ -282,6 +316,7 @@ class Stratify:
 
     def execute(self):
         plt.ion()
+        plt.tight_layout()
         plt.show(block=True)
 
 
