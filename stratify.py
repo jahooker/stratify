@@ -10,9 +10,6 @@ import starfile
 LMB = mpl.backend_bases.MouseButton(1)
 RMB = mpl.backend_bases.MouseButton(3)
 
-tomogram_filename = sys.argv[1]
-data_fn = sys.argv[2] if len(sys.argv) >= 3 else None
-
 def fix_particles(df):
     def f(imagename):
         parts = imagename.split('/')
@@ -29,11 +26,21 @@ class Stratify:
 
     cmap = plt.get_cmap('viridis')  # Colormap for FIB damage
 
-    def __init__(self, tomogram_filename: str, data_fn: str):
-        self.tn, ext = os.path.splitext(os.path.basename(tomogram_filename))
-        self.load_tomogram(tomogram_filename)
-        self.load_data(data_fn)
-        self.init_model()
+    def __init__(self, data_fn: str, where2look: str = None):
+        self.where2look = where2look.rstrip('/')
+        self.data = starfile.read(data_fn)
+        if 'rlnMicrographName' not in self.data['particles']:
+            fix_particles(self.data['particles'])
+        tns = sorted(set(self.data['particles']['rlnMicrographName']))
+        self.tn = tns[0]
+        self.load_particles()
+        self.load_tomogram(self.lookfor(self.tn))
+        def get_pixel_size(og):
+                this = self.data['optics']['rlnOpticsGroup'] == og
+                return self.data['optics']['rlnImagePixelSize'][this].values[0]
+        self.scale = self.particles['rlnOpticsGroup'] \
+            .apply(get_pixel_size).to_numpy() / self.tomogram_angpix
+        self.init_models()
         self.init_artists()
         # Reclaim some keys for our own use
         plt.rcParams["keymap.fullscreen"].remove('f')  
@@ -44,6 +51,12 @@ class Stratify:
             self.fig.canvas.mpl_connect('key_press_event', self.onkeydown),
         ]
         self.draw_particles(self.particles)
+        self.keepalive = []
+        self.tb = None
+
+    def get_current_particles(self):
+        these = self.data['particles']['rlnMicrographName'] == self.tn
+        return self.data['particles'][these]
 
     def load_tomogram(self, fn: str):
         self.tomogram = mrcfile.read(fn)
@@ -54,28 +67,38 @@ class Stratify:
                                / np.array((d, h, w)), decimals=3)
             assert x == y == z, "Tomogram pixel spacing is different in X,Y,Z!"
             self.tomogram_angpix = x
+        print(f'Loaded {fn}')
 
-    def load_data(self, fn: str):
-        self.data = fn and starfile.read(fn)
+    def lookfor(self, tn: str):
+        return f'{self.where2look}/{tn}.mrc'
+
+    def reload_tomogram(self, tn: str):
+        self.tn = tn
+        self.load_tomogram(self.lookfor(tn))
+        self.particles = self.get_current_particles()
+        self.scale = 1
+        def get_pixel_size(og):
+                this = self.data['optics']['rlnOpticsGroup'] == og
+                return self.data['optics']['rlnImagePixelSize'][this].values[0]
+        self.scale = self.particles['rlnOpticsGroup'] \
+            .apply(get_pixel_size).to_numpy() / self.tomogram_angpix
+        self.artist.set_data(self.tomogram[:,:,self.i])
+        self.draw_particles(self.particles)
+        self.draw_model()
+
+    def load_particles(self):
         self.particles = self.data and self.data['particles']
         if self.particles is not None:
             if 'rlnMicrographName' not in self.particles:
                 fix_particles(self.particles)
             these = self.particles['rlnMicrographName'] == self.tn
             self.particles = self.particles[these]
-        self.scale = 1
-        if self.data is not None:
-            def get_pixel_size(og):
-                this = self.data['optics']['rlnOpticsGroup'] == og
-                return self.data['optics']['rlnImagePixelSize'][this].values[0]
-            self.scale = self.particles['rlnOpticsGroup'] \
-                .apply(get_pixel_size).to_numpy() / self.tomogram_angpix
 
     def init_artists(self):
         w, h, d = self.tomogram.shape
         self.istep = 10
         self.i = d // 2 // self.istep * self.istep  # Center to the nearest step
-        self.fig = plt.figure(self.tn, figsize=(8, 8 * w / h))
+        self.fig = plt.figure('Stratify', figsize=(8, 8 * w / h))
         self.ax = self.fig.gca()
         self.artist = self.ax.imshow(self.tomogram[:,:,self.i], cmap='gray')
         self.overlay = self.ax.imshow(np.zeros((w, h)), cmap=self.cmap, alpha=0, vmin=0, vmax=1)
@@ -88,17 +111,16 @@ class Stratify:
                                                           linestyle='-', color=hi)
         self.scatter = self.ax.scatter([], [], marker='o', color='white', linewidths=0)
 
-    def init_model(self):
-        self.uplane = None
-        self.dplane = None
-        self.upoints = {}
-        self.dpoints = {}
-        self.model_is_flat = False
+    def init_models(self):
+        tns = sorted(set(self.data['particles']['rlnMicrographName']))
+        self.pertomopointlists = {tn: [{}, {}] for tn in tns}
+        self.pertomomodels = {tn: [None, None] for tn in tns}
+        self.pertomo_model_is_flat = {tn: False for tn in tns}
 
     def default_model(self):
         w, h, d = self.tomogram.shape
-        uplane = np.array((0, 1, 0)), np.array([(h/2,   w/3, d/2)])
-        dplane = np.array((0, 1, 0)), np.array([(h/2, 2*w/3, d/2)])
+        uplane = np.array((0, 0, 1)), np.array([(h/2,   w/3, d/2)])
+        dplane = np.array((0, 0, 1)), np.array([(h/2, 2*w/3, d/2)])
         return uplane, dplane
 
     def default_particles(self):
@@ -138,7 +160,7 @@ class Stratify:
         # Position scatter points
         self.scatter.set_offsets(xyz[[1,2],:].T)
 
-        if self.uplane is not None and self.dplane is not None:
+        if self.pertomomodels[self.tn][0] is not None and self.pertomomodels[self.tn][1] is not None:
             # Colour scatter points
             nanometers = self.tomogram_angpix / 10
             prox = self.surface_proximity(xyz.T) * nanometers
@@ -147,17 +169,17 @@ class Stratify:
     def onclick(self, event):
         p = event.xdata, event.ydata
         if event.button == LMB:
-            if self.i in self.upoints:
-                self.upoints[self.i].append(p)
+            if self.i in self.pertomopointlists[self.tn][0]:
+                self.pertomopointlists[self.tn][0][self.i].append(p)
             else:
-                self.upoints[self.i] = [p]
-            self.draw_points(self.upoints, self.uline)
+                self.pertomopointlists[self.tn][0][self.i] = [p]
+            self.draw_points(self.pertomopointlists[self.tn][0], self.uline)
         if event.button == RMB:
-            if self.i in self.dpoints:
-                self.dpoints[self.i].append(p)
+            if self.i in self.pertomopointlists[self.tn][1]:
+                self.pertomopointlists[self.tn][1][self.i].append(p)
             else:
-                self.dpoints[self.i] = [p]
-            self.draw_points(self.dpoints, self.dline)
+                self.pertomopointlists[self.tn][1][self.i] = [p]
+            self.draw_points(self.pertomopointlists[self.tn][1], self.dline)
 
     def changeslice(self, newi: int):
         w, h, d = self.tomogram.shape
@@ -168,40 +190,40 @@ class Stratify:
         self.draw_model()
 
     def flatten_model(self):
-        self.model_is_flat = True
-        if self.uplane is None or self.dplane is None: return
-        un, uc = self.uplane
-        dn, dc = self.dplane
+        self.pertomo_model_is_flat[self.tn] = True
+        if self.pertomomodels[self.tn][0] is None or self.pertomomodels[self.tn][1] is None: return
+        un, uc = self.pertomomodels[self.tn][0]
+        dn, dc = self.pertomomodels[self.tn][1]
         n = (un + dn) / 2  # Combine top and bottom normals
-        self.uplane = n, uc
-        self.dplane = n, dc
+        self.pertomomodels[self.tn][0] = n, uc
+        self.pertomomodels[self.tn][1] = n, dc
 
     def unflatten_model(self):
-        self.model_is_flat = False
+        self.pertomo_model_is_flat[self.tn] = False
         self.update_model()
         # Rather than recalculate the model,
         # it would be cheaper to simply recall it from before we flattened it.
 
     def update_model(self):
-        # if self.uplane is None and self.dplane is None:
-        #     self.uplane, self.dplane = self.default_model()
-        self.uplane = self.fit_plane(self.upoints)
-        self.dplane = self.fit_plane(self.dpoints)
-        if self.model_is_flat:
+        # if self.pertomomodels[self.tn][0] is None and self.pertomomodels[self.tn][1] is None:
+        #     self.pertomomodels[self.tn][0], self.pertomomodels[self.tn][1] = self.default_model()
+        self.pertomomodels[self.tn][0] = self.fit_plane(self.pertomopointlists[self.tn][0])
+        self.pertomomodels[self.tn][1] = self.fit_plane(self.pertomopointlists[self.tn][1])
+        if self.pertomo_model_is_flat[self.tn]:
             self.flatten_model()
-        self.draw_plane_intersection(self.uplane, self.uplane_line)
-        self.draw_plane_intersection(self.dplane, self.dplane_line)
+        self.draw_plane_intersection(self.pertomomodels[self.tn][0], self.uplane_line)
+        self.draw_plane_intersection(self.pertomomodels[self.tn][1], self.dplane_line)
 
     @staticmethod
     def tilt(plane):
         if plane is not None:
             v, _ = plane
-            return np.arccos(np.abs(np.dot(v, np.array((0, 1, 0)))))
+            return np.arccos(np.abs(np.dot(v, np.array((0, 0, 1)))))
 
     def print_model(self):
-        a, b = self.tilt(self.uplane), self.tilt(self.dplane)
+        a, b = self.tilt(self.pertomomodels[self.tn][0]), self.tilt(self.pertomomodels[self.tn][1])
         if a is None and b is None: return
-        if self.model_is_flat and a is not None and b is not None:
+        if self.pertomo_model_is_flat[self.tn] and a is not None and b is not None:
             assert a == b, "Top and bottom planes should be parallel, but aren't!"
             print(f'Lamella is tilted by {np.degrees(a):.1f}°')
         else:
@@ -215,13 +237,16 @@ class Stratify:
                   f' = {int(thickness * self.tomogram_angpix / 10)} nm')
 
     def draw_model(self):
-        self.draw_points(self.upoints, self.uline)
-        self.draw_points(self.dpoints, self.dline)
-        self.draw_plane_intersection(self.uplane, self.uplane_line)
-        self.draw_plane_intersection(self.dplane, self.dplane_line)
+        self.draw_points(self.pertomopointlists[self.tn][0], self.uline)
+        self.draw_points(self.pertomopointlists[self.tn][1], self.dline)
+        self.draw_plane_intersection(self.pertomomodels[self.tn][0], self.uplane_line)
+        self.draw_plane_intersection(self.pertomomodels[self.tn][1], self.dplane_line)
         w, h, d = self.tomogram.shape
         # Color overlay
-        if self.uplane is None and self.dplane is None: return
+        if self.pertomomodels[self.tn][0] is None and self.pertomomodels[self.tn][1] is None:
+            self.overlay.set_data(np.zeros((w, h)))
+            self.overlay.set_alpha(0)
+            return
         yz = np.array(np.meshgrid(np.arange(h), np.arange(w))).T
         x = np.full((h, w, 1), self.i)
         xyz = np.dstack((x, yz))
@@ -235,11 +260,11 @@ class Stratify:
         '''
         assert xyz.shape[-1] == 3
         du = dd = np.zeros(xyz.shape[:-1])
-        if self.uplane is not None:
-            un, uc = self.uplane
+        if self.pertomomodels[self.tn][0] is not None:
+            un, uc = self.pertomomodels[self.tn][0]
             du = np.dot(xyz - uc, un)
-        if self.dplane is not None:
-            dn, dc = self.dplane
+        if self.pertomomodels[self.tn][1] is not None:
+            dn, dc = self.pertomomodels[self.tn][1]
             dd = np.dot(dc - xyz, dn)
         return np.minimum(du, dd)
 
@@ -247,8 +272,8 @@ class Stratify:
         ''' How thick (in px) is the lamella
             at the midpoint of our upper and lower centroids?
         '''
-        if self.uplane is None or self.dplane is None: return
-        (un, uc), (dn, dc) = self.uplane, self.dplane
+        if self.pertomomodels[self.tn][0] is None or self.pertomomodels[self.tn][1] is None: return
+        (un, uc), (dn, dc) = self.pertomomodels[self.tn][0], self.pertomomodels[self.tn][1]
         c = (uc + dc) / 2
         c2u = un * np.dot(un, c - uc)
         c2d = dn * np.dot(dn, c - dc)
@@ -272,7 +297,7 @@ class Stratify:
                 self.print_model()
                 self.draw_particles(self.particles)
             case 'f':  # Flatten model
-                if not self.model_is_flat:
+                if not self.pertomo_model_is_flat[self.tn]:
                     self.flatten_model()
                     print('Model flattened.')
                 else:
@@ -287,10 +312,34 @@ class Stratify:
                 N = len(self.particles)
                 ax.hist(self.particles['rlnCoordinateZ'], bins=N // 25)
                 plt.show()
+            case '<':
+                tns = sorted(set(self.data['particles']['rlnMicrographName']))
+                i = tns.index(self.tn)
+                self.tn = tns[(i - 1) % len(tns)]
+                self.reload_tomogram(self.tn)
+            case '>':
+                tns = sorted(set(self.data['particles']['rlnMicrographName']))
+                i = tns.index(self.tn)
+                self.tn = tns[(i + 1) % len(tns)]
+                self.reload_tomogram(self.tn)
+            case '1':
+                pass
+                # if self.tb is None:
+                #     fig, ax = plt.subplots(1, 1, figsize=(6, 0.5), num=' ')
+                #     self.tb = mpl.widgets.TextBox(ax, 'Open tomogram: ', textalignment='center')
+                #     self.tb.on_submit(self.load_tomogram)
+                #     def onclose(event): self.tb = None
+                #     fig.canvas.mpl_connect('close_event', onclose)
+                #     plt.tight_layout()
+                #     plt.show()
+                # else:
+                #     print('Text box is already open.')
 
     def draw_plane_intersection(self, vc, artist):
         # https://en.wikipedia.org/wiki/Plane–plane_intersection
-        if vc is None: return
+        if vc is None:
+            artist.set_data([], [])
+            return
         v, c = vc
         u = np.array((1, 0, 0))
         uxv = np.cross(u, v)
@@ -427,15 +476,7 @@ def cell(tomogram_filename):
     plt.ion()
     plt.show(block=True)
 
-def stratify_particles(n, t, b):
-    ''' `n` shall be a vector normal to the plane of the lamella.
-        `t`, `b` shall be points on the top, bottom surface of the lamella.
-        `particles` shall be a `DataFrame` of particles.
-    '''
-
-
-if '--lamella' in sys.argv:
-    routine = Stratify(tomogram_filename, data_fn)
+if __name__ == '__main__':
+    _, data_fn, where2look = sys.argv
+    routine = Stratify(data_fn, where2look)
     routine.execute()
-if '--cell' in sys.argv:
-    cell(tomogram_filename)
