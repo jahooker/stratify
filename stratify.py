@@ -28,6 +28,7 @@ class Stratify:
 
     def __init__(self, data_fn: str, where2look: str = None):
         self.where2look = where2look.rstrip('/')
+        assert os.path.isdir(self.where2look), f'{self.where2look} is not a directory!'
         self.data = starfile.read(data_fn)
         if 'rlnMicrographName' not in self.data['particles']:
             fix_particles(self.data['particles'])
@@ -58,6 +59,9 @@ class Stratify:
         these = self.data['particles']['rlnMicrographName'] == self.tn
         return self.data['particles'][these]
 
+    def current_particle_selection(self):
+        return self.data['particles']['rlnMicrographName'] == self.tn
+
     def load_tomogram(self, fn: str):
         self.tomogram = mrcfile.read(fn)
         w, h, d = self.tomogram.shape
@@ -72,14 +76,13 @@ class Stratify:
     def lookfor(self, tn: str):
         return f'{self.where2look}/{tn}.mrc'
 
-    def reload_tomogram(self, tn: str):
+    def load_new_tomogram(self, tn: str):
         self.tn = tn
         self.load_tomogram(self.lookfor(tn))
         self.particles = self.get_current_particles()
-        self.scale = 1
         def get_pixel_size(og):
-                this = self.data['optics']['rlnOpticsGroup'] == og
-                return self.data['optics']['rlnImagePixelSize'][this].values[0]
+            this = self.data['optics']['rlnOpticsGroup'] == og
+            return self.data['optics']['rlnImagePixelSize'][this].values[0]
         self.scale = self.particles['rlnOpticsGroup'] \
             .apply(get_pixel_size).to_numpy() / self.tomogram_angpix
         self.artist.set_data(self.tomogram[:,:,self.i])
@@ -99,17 +102,18 @@ class Stratify:
         self.istep = 10
         self.i = d // 2 // self.istep * self.istep  # Center to the nearest step
         self.fig = plt.figure('Stratify', figsize=(8, 8 * w / h))
-        self.ax = self.fig.gca()
-        self.artist = self.ax.imshow(self.tomogram[:,:,self.i], cmap='gray')
-        self.overlay = self.ax.imshow(np.zeros((w, h)), cmap=self.cmap, alpha=0, vmin=0, vmax=1)
-        self.ax.set_xlabel('Y')
-        self.ax.set_ylabel('Z')
-        hi = self.cmap(1.)
-        self.uline,       = self.ax.plot([], [], marker='^', linestyle='',  color=hi)
-        self.dline,       = self.ax.plot([], [], marker='v', linestyle='',  color=hi)
-        self.uplane_line, self.dplane_line = self.ax.plot([], [], [], [],
-                                                          linestyle='-', color=hi)
-        self.scatter = self.ax.scatter([], [], marker='o', color='white', linewidths=0)
+        ax = self.fig.gca()
+        self.artist  = ax.imshow(self.tomogram[:,:,self.i],
+                                 cmap='gray')
+        self.overlay = ax.imshow(np.zeros((w, h)),
+                                 cmap=self.cmap, alpha=0, vmin=0.0, vmax=1.0)
+        ax.set_xlabel('Y')
+        ax.set_ylabel('Z')
+        hi = self.cmap(1.0)
+        self.markers = (*ax.plot([], [], marker='^', linestyle='', color=hi),
+                        *ax.plot([], [], marker='v', linestyle='', color=hi))
+        self.plane_intersections = ax.plot([], [], [], [], linestyle='-', color=hi)
+        self.scatter = ax.scatter([], [], marker='o', color='white', linewidths=0)
 
     def init_models(self):
         tns = sorted(set(self.data['particles']['rlnMicrographName']))
@@ -119,9 +123,9 @@ class Stratify:
 
     def default_model(self):
         w, h, d = self.tomogram.shape
-        uplane = np.array((0, 0, 1)), np.array([(h/2,   w/3, d/2)])
-        dplane = np.array((0, 0, 1)), np.array([(h/2, 2*w/3, d/2)])
-        return uplane, dplane
+        P0 = np.array((0, 0, 1)), np.array((h/2,   w/3, d/2))
+        P1 = np.array((0, 0, 1)), np.array((h/2, 2*w/3, d/2))
+        return P0, P1
 
     def default_particles(self):
         w, h, d = self.tomogram.shape
@@ -143,25 +147,28 @@ class Stratify:
         if DEBUG:
             self.scatter.set_alpha(0.5)
             xyz = self.default_particles()
-        elif particles is None:
-            return
         else:
             # Show all particles within half a step of this slice
             near = self.istep // 2
-            these = np.abs(particles['rlnCoordinateX'] * self.scale - self.i) <= near
+            scale = particles['rlnDetectorPixelSize'] / self.tomogram_angpix
+            these = np.abs(particles['rlnCoordinateX'] * scale - self.i) <= near
             these_particles = particles[these]
             N = len(these_particles)
             print(f'{N} particles within {near} px of slice {self.i}')
             xyz = np.array((these_particles['rlnCoordinateX'],
                             these_particles['rlnCoordinateY'],
-                            these_particles['rlnCoordinateZ'])) * self.scale[these]
+                            these_particles['rlnCoordinateZ'])) \
+                * scale[these].to_numpy().reshape(1, N)
             assert xyz.shape == (3, N)
 
         # Position scatter points
         self.scatter.set_offsets(xyz[[1,2],:].T)
 
-        if self.pertomomodels[self.tn][0] is not None and self.pertomomodels[self.tn][1] is not None:
-            # Colour scatter points
+        # Colour scatter points
+        if self.pertomomodels[self.tn][0] is None \
+        or self.pertomomodels[self.tn][1] is None:
+            self.scatter.set_color('white')
+        else:
             nanometers = self.tomogram_angpix / 10
             prox = self.surface_proximity(xyz.T) * nanometers
             self.scatter.set_color(self.cmap(1 - prox / 50))
@@ -173,13 +180,13 @@ class Stratify:
                 self.pertomopointlists[self.tn][0][self.i].append(p)
             else:
                 self.pertomopointlists[self.tn][0][self.i] = [p]
-            self.draw_points(self.pertomopointlists[self.tn][0], self.uline)
+            self.draw_points(self.pertomopointlists[self.tn][0], self.markers[0])
         if event.button == RMB:
             if self.i in self.pertomopointlists[self.tn][1]:
                 self.pertomopointlists[self.tn][1][self.i].append(p)
             else:
                 self.pertomopointlists[self.tn][1][self.i] = [p]
-            self.draw_points(self.pertomopointlists[self.tn][1], self.dline)
+            self.draw_points(self.pertomopointlists[self.tn][1], self.markers[1])
 
     def changeslice(self, newi: int):
         w, h, d = self.tomogram.shape
@@ -192,11 +199,11 @@ class Stratify:
     def flatten_model(self):
         self.pertomo_model_is_flat[self.tn] = True
         if self.pertomomodels[self.tn][0] is None or self.pertomomodels[self.tn][1] is None: return
-        un, uc = self.pertomomodels[self.tn][0]
-        dn, dc = self.pertomomodels[self.tn][1]
-        n = (un + dn) / 2  # Combine top and bottom normals
-        self.pertomomodels[self.tn][0] = n, uc
-        self.pertomomodels[self.tn][1] = n, dc
+        n0, c0 = self.pertomomodels[self.tn][0]
+        n1, c1 = self.pertomomodels[self.tn][1]
+        n = (n0 + n1) / 2  # Combine top and bottom normals
+        self.pertomomodels[self.tn][0] = n, c0
+        self.pertomomodels[self.tn][1] = n, c1
 
     def unflatten_model(self):
         self.pertomo_model_is_flat[self.tn] = False
@@ -211,8 +218,8 @@ class Stratify:
         self.pertomomodels[self.tn][1] = self.fit_plane(self.pertomopointlists[self.tn][1])
         if self.pertomo_model_is_flat[self.tn]:
             self.flatten_model()
-        self.draw_plane_intersection(self.pertomomodels[self.tn][0], self.uplane_line)
-        self.draw_plane_intersection(self.pertomomodels[self.tn][1], self.dplane_line)
+        self.draw_plane_intersection(self.pertomomodels[self.tn][0], self.plane_intersections[0])
+        self.draw_plane_intersection(self.pertomomodels[self.tn][1], self.plane_intersections[1])
 
     @staticmethod
     def tilt(plane):
@@ -221,7 +228,8 @@ class Stratify:
             return np.arccos(np.abs(np.dot(v, np.array((0, 0, 1)))))
 
     def print_model(self):
-        a, b = self.tilt(self.pertomomodels[self.tn][0]), self.tilt(self.pertomomodels[self.tn][1])
+        a, b = (self.tilt(self.pertomomodels[self.tn][0]),
+                self.tilt(self.pertomomodels[self.tn][1]))
         if a is None and b is None: return
         if self.pertomo_model_is_flat[self.tn] and a is not None and b is not None:
             assert a == b, "Top and bottom planes should be parallel, but aren't!"
@@ -237,13 +245,16 @@ class Stratify:
                   f' = {int(thickness * self.tomogram_angpix / 10)} nm')
 
     def draw_model(self):
-        self.draw_points(self.pertomopointlists[self.tn][0], self.uline)
-        self.draw_points(self.pertomopointlists[self.tn][1], self.dline)
-        self.draw_plane_intersection(self.pertomomodels[self.tn][0], self.uplane_line)
-        self.draw_plane_intersection(self.pertomomodels[self.tn][1], self.dplane_line)
+        self.draw_points(self.pertomopointlists[self.tn][0], self.markers[0])
+        self.draw_points(self.pertomopointlists[self.tn][1], self.markers[1])
+        self.draw_plane_intersection(self.pertomomodels[self.tn][0], self.plane_intersections[0])
+        self.draw_plane_intersection(self.pertomomodels[self.tn][1], self.plane_intersections[1])
+        self.draw_overlay()
+
+    def draw_overlay(self):
         w, h, d = self.tomogram.shape
-        # Color overlay
-        if self.pertomomodels[self.tn][0] is None and self.pertomomodels[self.tn][1] is None:
+        if self.pertomomodels[self.tn][0] is None \
+        or self.pertomomodels[self.tn][1] is None:
             self.overlay.set_data(np.zeros((w, h)))
             self.overlay.set_alpha(0)
             return
@@ -258,26 +269,26 @@ class Stratify:
     def surface_proximity(self, xyz):
         ''' How close (in px) to the lamella surface are the particles?
         '''
-        assert xyz.shape[-1] == 3
-        du = dd = np.zeros(xyz.shape[:-1])
+        assert xyz.shape[-1] == 3, xyz.shape
+        d0 = d1 = np.zeros(xyz.shape[:-1])
         if self.pertomomodels[self.tn][0] is not None:
-            un, uc = self.pertomomodels[self.tn][0]
-            du = np.dot(xyz - uc, un)
+            n0, c0 = self.pertomomodels[self.tn][0]
+            d0 = np.dot(xyz - c0, n0)
         if self.pertomomodels[self.tn][1] is not None:
-            dn, dc = self.pertomomodels[self.tn][1]
-            dd = np.dot(dc - xyz, dn)
-        return np.minimum(du, dd)
+            n1, c1 = self.pertomomodels[self.tn][1]
+            d1 = np.dot(c1 - xyz, n1)
+        return np.minimum(d0, d1)
 
     def lamella_thickness(self):
         ''' How thick (in px) is the lamella
             at the midpoint of our upper and lower centroids?
         '''
         if self.pertomomodels[self.tn][0] is None or self.pertomomodels[self.tn][1] is None: return
-        (un, uc), (dn, dc) = self.pertomomodels[self.tn][0], self.pertomomodels[self.tn][1]
-        c = (uc + dc) / 2
-        c2u = un * np.dot(un, c - uc)
-        c2d = dn * np.dot(dn, c - dc)
-        return mag(c2u - c2d)
+        (n0, c0), (n1, c1) = self.pertomomodels[self.tn][0], self.pertomomodels[self.tn][1]
+        c = (c0 + c1) / 2
+        c2c0 = n0 * np.dot(n0, c - c0)
+        c2c1 = n1 * np.dot(n1, c - c1)
+        return mag(c2c0 - c2c1)
 
     def onkeydown(self, event):
         # NOTE Don't clobber default keypress callbacks!
@@ -306,22 +317,20 @@ class Stratify:
                 self.draw_model()
                 self.print_model()
                 self.draw_particles(self.particles)
-            case '0':
-                # TODO Display histogram of particle proximity to surface
-                fig, ax = plt.subplots(1, 1)
-                N = len(self.particles)
-                ax.hist(self.particles['rlnCoordinateZ'], bins=N // 25)
-                plt.show()
             case '<':
                 tns = sorted(set(self.data['particles']['rlnMicrographName']))
                 i = tns.index(self.tn)
                 self.tn = tns[(i - 1) % len(tns)]
-                self.reload_tomogram(self.tn)
+                self.load_new_tomogram(self.tn)
             case '>':
                 tns = sorted(set(self.data['particles']['rlnMicrographName']))
                 i = tns.index(self.tn)
                 self.tn = tns[(i + 1) % len(tns)]
-                self.reload_tomogram(self.tn)
+                self.load_new_tomogram(self.tn)
+            case 'w':
+                self.write_depth_to_data()
+            case 'd':
+                self.display_depth_histogram()
             case '1':
                 pass
                 # if self.tb is None:
@@ -334,6 +343,28 @@ class Stratify:
                 #     plt.show()
                 # else:
                 #     print('Text box is already open.')
+
+    def write_depth_to_data(self):
+        particles = self.get_current_particles()
+        N = len(particles)
+        px = particles['rlnDetectorPixelSize'] \
+            .to_numpy().reshape(N, 1)  / self.tomogram_angpix
+        xyz = np.array(particles[['rlnCoordinateX',
+                                    'rlnCoordinateY',
+                                    'rlnCoordinateZ']]) * px
+        if 'Depth' not in self.data['particles']:
+            self.data['particles']['Depth'] = np.NAN
+        these = self.current_particle_selection()
+        nanometers = self.tomogram_angpix / 10
+        self.data['particles'].loc[these, 'Depth'] \
+            = self.surface_proximity(xyz) * nanometers
+
+    def display_depth_histogram(self):
+        particles = self.get_current_particles()
+        N = len(particles)
+        fig = plt.figure('Depth distribution')
+        fig.gca().hist(particles['Depth'], bins=N // 25)
+        plt.show()
 
     def draw_plane_intersection(self, vc, artist):
         # https://en.wikipedia.org/wiki/Plane–plane_intersection
