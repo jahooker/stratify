@@ -1,6 +1,8 @@
 #!/lmb/home/jhooker/anaconda3/envs/stratify/bin/python
 import os
 import sys
+import tkinter as tk
+import tkinter.filedialog
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
@@ -47,7 +49,6 @@ class Stratify:
             self.fig.canvas.mpl_connect('key_press_event', self.onkeydown),
         ]
         self.draw_particles(self.particles)
-        self.keepalive = []
         self.tb = None
 
     def get_current_particles(self):
@@ -188,12 +189,11 @@ class Stratify:
 
     def flatten_model(self):
         self.pertomo_model_is_flat[self.tn] = True
-        if self.pertomomodels[self.tn][0] is None or self.pertomomodels[self.tn][1] is None: return
-        n0, c0 = self.pertomomodels[self.tn][0]
-        n1, c1 = self.pertomomodels[self.tn][1]
+        if self.pertomomodels[self.tn][0] is None \
+        or self.pertomomodels[self.tn][1] is None: return
+        (n0, c0), (n1, c1) = self.pertomomodels[self.tn]
         n = (n0 + n1) / 2  # Combine top and bottom normals
-        self.pertomomodels[self.tn][0] = n, c0
-        self.pertomomodels[self.tn][1] = n, c1
+        self.pertomomodels[self.tn] = (n, c0), (n, c1)
 
     def unflatten_model(self):
         self.pertomo_model_is_flat[self.tn] = False
@@ -218,8 +218,7 @@ class Stratify:
             return np.arccos(np.abs(np.dot(v, np.array((0, 0, 1)))))
 
     def print_model(self):
-        a, b = (self.tilt(self.pertomomodels[self.tn][0]),
-                self.tilt(self.pertomomodels[self.tn][1]))
+        a, b = map(self.tilt, self.pertomomodels[self.tn])
         if a is None and b is None: return
         if self.pertomo_model_is_flat[self.tn] and a is not None and b is not None:
             assert a == b, "Top and bottom planes should be parallel, but aren't!"
@@ -273,8 +272,9 @@ class Stratify:
         ''' How thick (in px) is the lamella
             at the midpoint of our upper and lower centroids?
         '''
-        if self.pertomomodels[self.tn][0] is None or self.pertomomodels[self.tn][1] is None: return
-        (n0, c0), (n1, c1) = self.pertomomodels[self.tn][0], self.pertomomodels[self.tn][1]
+        if self.pertomomodels[self.tn][0] is None \
+        or self.pertomomodels[self.tn][1] is None: return
+        (n0, c0), (n1, c1) = self.pertomomodels[self.tn]
         c = (c0 + c1) / 2
         c2c0 = n0 * np.dot(n0, c - c0)
         c2c1 = n1 * np.dot(n1, c - c1)
@@ -307,32 +307,26 @@ class Stratify:
                 self.draw_model()
                 self.print_model()
                 self.draw_particles(self.particles)
-            case '<':
-                tns = sorted(set(self.data['particles']['rlnMicrographName']))
-                i = tns.index(self.tn)
-                self.tn = tns[(i - 1) % len(tns)]
-                self.load_new_tomogram(self.tn)
             case '>':
-                tns = sorted(set(self.data['particles']['rlnMicrographName']))
-                i = tns.index(self.tn)
-                self.tn = tns[(i + 1) % len(tns)]
-                self.load_new_tomogram(self.tn)
+                self.switch_tomogram(+1)
+            case '<':
+                self.switch_tomogram(-1)
+            case 'd':
+                self.write_depth_to_data()
+                self.display_depth_histogram()
             case 'w':
                 self.write_depth_to_data()
-            case 'd':
-                self.display_depth_histogram()
-            case '1':
-                pass
-                # if self.tb is None:
-                #     fig, ax = plt.subplots(1, 1, figsize=(6, 0.5), num=' ')
-                #     self.tb = mpl.widgets.TextBox(ax, 'Open tomogram: ', textalignment='center')
-                #     self.tb.on_submit(self.load_tomogram)
-                #     def onclose(event): self.tb = None
-                #     fig.canvas.mpl_connect('close_event', onclose)
-                #     plt.tight_layout()
-                #     plt.show()
-                # else:
-                #     print('Text box is already open.')
+                root = tk.Tk()
+                root.withdraw()
+                saveasfilename = tk.filedialog.asksaveasfilename(title='Save STAR file')
+                starfile.write(self.data, saveasfilename, overwrite=True)
+                print(f'Saved to {saveasfilename}')
+
+    def switch_tomogram(self, increment: int):
+        tns = sorted(set(self.data['particles']['rlnMicrographName']))
+        i = tns.index(self.tn)
+        self.tn = tns[(i + increment) % len(tns)]
+        self.load_new_tomogram(self.tn)
 
     def write_depth_to_data(self):
         particles = self.get_current_particles()
