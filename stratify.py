@@ -79,6 +79,8 @@ class Stratify:
         self.ax = self.fig.gca()
         self.artist = self.ax.imshow(self.tomogram[:,:,self.i], cmap='gray')
         self.overlay = self.ax.imshow(np.zeros((w, h)), cmap=self.cmap, alpha=0, vmin=0, vmax=1)
+        self.ax.set_xlabel('Y')
+        self.ax.set_ylabel('Z')
         hi = self.cmap(1.)
         self.uline,       = self.ax.plot([], [], marker='^', linestyle='',  color=hi)
         self.dline,       = self.ax.plot([], [], marker='v', linestyle='',  color=hi)
@@ -132,14 +134,14 @@ class Stratify:
                             these_particles['rlnCoordinateY'],
                             these_particles['rlnCoordinateZ'])) * self.scale[these]
             assert xyz.shape == (3, N)
-            self.scatter.set_offsets(xyz[[1,2],:].T)
 
         # Position scatter points
         self.scatter.set_offsets(xyz[[1,2],:].T)
 
         if self.uplane is not None and self.dplane is not None:
             # Colour scatter points
-            prox = self.particle_surface_proximity(xyz)
+            nanometers = self.tomogram_angpix / 10
+            prox = self.surface_proximity(xyz.T) * nanometers
             self.scatter.set_color(self.cmap(1 - prox / 50))
 
     def onclick(self, event):
@@ -168,11 +170,11 @@ class Stratify:
     def flatten_model(self):
         self.model_is_flat = True
         if self.uplane is None or self.dplane is None: return
-        un, (uc,) = self.uplane
-        dn, (dc,) = self.dplane
+        un, uc = self.uplane
+        dn, dc = self.dplane
         n = (un + dn) / 2  # Combine top and bottom normals
-        self.uplane = n, (uc,)
-        self.dplane = n, (dc,)
+        self.uplane = n, uc
+        self.dplane = n, dc
 
     def unflatten_model(self):
         self.model_is_flat = False
@@ -208,19 +210,9 @@ class Stratify:
             if b is not None:
                 print(f'Bottom surface of lamella is tilted by {np.degrees(b):.1f}°')
         if a is not None and b is not None:
-            un, uc, dn, dc = self.get_model()
-            # How thick is the lamella at the midpoint of our upper and lower centroids?
-            c = (uc + dc) / 2
-            c2u = un * np.dot(un, c - uc)
-            c2d = dn * np.dot(dn, c - dc)
-            thickness = mag(c2u - c2d)
+            thickness = self.lamella_thickness()
             print(f'Lamella thickness: {int(thickness)} px'
                   f' = {int(thickness * self.tomogram_angpix / 10)} nm')
-
-    def get_model(self):
-        un, (uc,) = self.uplane
-        dn, (dc,) = self.dplane
-        return map(lambda v: v[[2,0,1]], (un, uc, dn, dc))
 
     def draw_model(self):
         self.draw_points(self.upoints, self.uline)
@@ -229,25 +221,38 @@ class Stratify:
         self.draw_plane_intersection(self.dplane, self.dplane_line)
         w, h, d = self.tomogram.shape
         # Color overlay
-        if self.uplane is not None and self.dplane is not None:
-            yz = np.array(np.meshgrid(np.arange(h), np.arange(w))).T
-            x = np.full((h, w, 1), self.i)
-            xyz = np.dstack((x, yz))
-            un, uc, dn, dc = self.get_model()
-            du = np.dot(xyz - uc, un)
-            dd = np.dot(dc - xyz, dn)
-            prox = np.minimum(du, dd) * self.tomogram_angpix / 10
-            self.overlay.set_alpha(0.2)
-            self.overlay.set_data(1 - prox.T / 50)
+        if self.uplane is None and self.dplane is None: return
+        yz = np.array(np.meshgrid(np.arange(h), np.arange(w))).T
+        x = np.full((h, w, 1), self.i)
+        xyz = np.dstack((x, yz))
+        nanometers = self.tomogram_angpix / 10
+        prox = self.surface_proximity(xyz)
+        self.overlay.set_alpha(0.2)
+        self.overlay.set_data(1 - prox.T * nanometers / 50)
 
-    def particle_surface_proximity(self, xyz):
-        ''' How close (in nanometers) to the lamella surface are the particles?
+    def surface_proximity(self, xyz):
+        ''' How close (in px) to the lamella surface are the particles?
+        '''
+        assert xyz.shape[-1] == 3
+        du = dd = np.zeros(xyz.shape[:-1])
+        if self.uplane is not None:
+            un, uc = self.uplane
+            du = np.dot(xyz - uc, un)
+        if self.dplane is not None:
+            dn, dc = self.dplane
+            dd = np.dot(dc - xyz, dn)
+        return np.minimum(du, dd)
+
+    def lamella_thickness(self):
+        ''' How thick (in px) is the lamella
+            at the midpoint of our upper and lower centroids?
         '''
         if self.uplane is None or self.dplane is None: return
-        un, uc, dn, dc = self.get_model()
-        du = np.dot(xyz.T - uc, un)
-        dd = np.dot(dc - xyz.T, dn)
-        return np.minimum(du, dd) * self.tomogram_angpix / 10
+        (un, uc), (dn, dc) = self.uplane, self.dplane
+        c = (uc + dc) / 2
+        c2u = un * np.dot(un, c - uc)
+        c2d = dn * np.dot(dn, c - dc)
+        return mag(c2u - c2d)
 
     def onkeydown(self, event):
         # NOTE Don't clobber default keypress callbacks!
@@ -286,34 +291,34 @@ class Stratify:
     def draw_plane_intersection(self, vc, artist):
         # https://en.wikipedia.org/wiki/Plane–plane_intersection
         if vc is None: return
-        v, (c,) = vc
-        u = np.array((0, 0, 1))
+        v, c = vc
+        u = np.array((1, 0, 0))
         uxv = np.cross(u, v)
         h1 = self.i
-        h2 = np.dot(v, c.T)
+        h2 = np.dot(v, c)
         uv = np.dot(u, v)
         c1 = (h1 - h2 * uv) / (1 - uv ** 2)
         c2 = (h2 - h1 * uv) / (1 - uv ** 2)
         l = np.linspace(-1000, +1000, 2).reshape(-1, 1)
-        r = c1 * u + c2 * v + l * uxv
-        artist.set_data(r[:,0], r[:,1])
+        r = u * c1 + v * c2 + uxv * l
+        artist.set_data(r[:,1], r[:,2])
 
     @staticmethod
     def fit_plane(points: dict):
-        xyz = []
-        for z, points2d in points.items():
-            xyz.extend((x, y, z) for x, y in points2d)
-        if len(xyz) < 3: return  # Not enough points to determine lamella tilt
+        points3d = []
+        for x, points2d in points.items():
+            points3d.extend((x, y, z) for y, z in points2d)
+        if len(points3d) < 3: return  # Not enough points to determine lamella tilt
         if len(points) < 2: return  # Points must be made over at least two slices
-        points = np.array(xyz).T
+        xyz = np.array(points3d).T
 
         # https://math.stackexchange.com/questions/99299/best-fitting-plane-given-a-set-of-points
-        centroid = np.mean(points, axis=1, keepdims=True)
-        U, S, Vh = np.linalg.svd(points - centroid)
+        centroid = np.mean(xyz, axis=1, keepdims=True)
+        U, S, Vh = np.linalg.svd(xyz - centroid)
         normal = normalised(U[:,-1])
         # Make normal point "up"
-        normal *= np.sign(np.dot(normal, np.array((0, 1, 0))))
-        return normal, centroid.T
+        normal *= np.sign(np.dot(normal, np.array((0, 0, 1))))
+        return normal.reshape(3), centroid.reshape(3)
 
     def execute(self):
         plt.ion()
