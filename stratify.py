@@ -36,11 +36,6 @@ class Stratify:
         self.tn = tns[0]
         self.load_particles()
         self.load_tomogram(self.lookfor(self.tn))
-        def get_pixel_size(og):
-                this = self.data['optics']['rlnOpticsGroup'] == og
-                return self.data['optics']['rlnImagePixelSize'][this].values[0]
-        self.scale = self.particles['rlnOpticsGroup'] \
-            .apply(get_pixel_size).to_numpy() / self.tomogram_angpix
         self.init_models()
         self.init_artists()
         # Reclaim some keys for our own use
@@ -80,11 +75,6 @@ class Stratify:
         self.tn = tn
         self.load_tomogram(self.lookfor(tn))
         self.particles = self.get_current_particles()
-        def get_pixel_size(og):
-            this = self.data['optics']['rlnOpticsGroup'] == og
-            return self.data['optics']['rlnImagePixelSize'][this].values[0]
-        self.scale = self.particles['rlnOpticsGroup'] \
-            .apply(get_pixel_size).to_numpy() / self.tomogram_angpix
         self.artist.set_data(self.tomogram[:,:,self.i])
         self.draw_particles(self.particles)
         self.draw_model()
