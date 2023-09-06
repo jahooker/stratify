@@ -1,11 +1,9 @@
 #!/lmb/home/jhooker/anaconda3/envs/stratify/bin/python
 import os
 import sys
-import tkinter as tk
-import tkinter.ttk
-import tkinter.filedialog
 import matplotlib as mpl
 import matplotlib.pyplot as plt
+import PyQt5
 import numpy as np
 import mrcfile
 import starfile
@@ -329,20 +327,16 @@ class Stratify:
                 self.display_depth_histogram()
             case 'w':
                 self.write_depth_to_data()
-                root = tk.Tk()
-                root.withdraw()
-                saveasfilename = tk.filedialog.asksaveasfilename(
-                    parent=root, initialdir='.',
-                    confirmoverwrite=True,  # This is bugged
-                    title='Save STAR file')
-                if type(saveasfilename) is str:
-                    starfile.write(self.data, saveasfilename, overwrite=True)
-                    print(f'Saved to {saveasfilename}')
-                elif saveasfilename == ():
+                fn, _ = PyQt5.QtWidgets.QFileDialog.getSaveFileName(
+                    self.fig.canvas.parent(), caption="Save STAR file")
+                if not fn:
                     pass
+                elif type(fn) is str:
+                    starfile.write(self.data, fn, overwrite=True)
+                    print(f'Saved to {fn}')
                 else:
-                    print('Warning: did not get appropriate file name.')
-                    print(saveasfilename)
+                    print('Warning: could not interpret file name.')
+                    print(fn)
 
     def remove_point(self, upper_or_lower: int):
         pointlist = self.pertomopointlists[self.tn][upper_or_lower]
