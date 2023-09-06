@@ -2,6 +2,7 @@
 import os
 import sys
 import tkinter as tk
+import tkinter.ttk
 import tkinter.filedialog
 import matplotlib as mpl
 import matplotlib.pyplot as plt
@@ -166,18 +167,19 @@ class Stratify:
 
     def onclick(self, event):
         p = event.xdata, event.ydata
+        pl0, pl1 = self.pertomopointlists[self.tn]
         if event.button == LMB:
-            if self.i in self.pertomopointlists[self.tn][0]:
-                self.pertomopointlists[self.tn][0][self.i].append(p)
-            else:
-                self.pertomopointlists[self.tn][0][self.i] = [p]
-            self.draw_points(self.pertomopointlists[self.tn][0], self.markers[0])
+            self.add_point(p, pl0)
+            self.draw_points(pl0, self.markers[0])
         if event.button == RMB:
-            if self.i in self.pertomopointlists[self.tn][1]:
-                self.pertomopointlists[self.tn][1][self.i].append(p)
-            else:
-                self.pertomopointlists[self.tn][1][self.i] = [p]
-            self.draw_points(self.pertomopointlists[self.tn][1], self.markers[1])
+            self.add_point(p, pl1)
+            self.draw_points(pl1, self.markers[1])
+
+    def add_point(self, point, pointlist):
+        if self.i in pointlist:
+            pointlist[self.i].append(point)
+        else:
+            pointlist[self.i] = [point]
 
     def changeslice(self, newi: int):
         w, h, d = self.tomogram.shape
@@ -204,8 +206,9 @@ class Stratify:
     def update_model(self):
         # if self.pertomomodels[self.tn][0] is None and self.pertomomodels[self.tn][1] is None:
         #     self.pertomomodels[self.tn][0], self.pertomomodels[self.tn][1] = self.default_model()
-        self.pertomomodels[self.tn][0] = self.fit_plane(self.pertomopointlists[self.tn][0])
-        self.pertomomodels[self.tn][1] = self.fit_plane(self.pertomopointlists[self.tn][1])
+        P0 = self.fit_plane(self.pertomopointlists[self.tn][0])
+        P1 = self.fit_plane(self.pertomopointlists[self.tn][1])
+        self.pertomomodels[self.tn] = P0, P1
         if self.pertomo_model_is_flat[self.tn]:
             self.flatten_model()
         self.draw_plane_intersection(self.pertomomodels[self.tn][0], self.plane_intersections[0])
@@ -292,6 +295,16 @@ class Stratify:
                 self.changeslice(self.i - self.istep)
                 self.draw_model()
                 self.draw_particles(self.particles)
+            case 'u':
+                # Remove last upper point added on this slice
+                self.remove_point(0)
+                self.draw_model()
+                self.draw_particles(self.particles)
+            case 'U':
+                # Remove last lower point added on this slice
+                self.remove_point(1)
+                self.draw_model()
+                self.draw_particles(self.particles)
             case 'r':  # Reload model
                 self.update_model()
                 self.draw_model()
@@ -318,9 +331,24 @@ class Stratify:
                 self.write_depth_to_data()
                 root = tk.Tk()
                 root.withdraw()
-                saveasfilename = tk.filedialog.asksaveasfilename(title='Save STAR file')
-                starfile.write(self.data, saveasfilename, overwrite=True)
-                print(f'Saved to {saveasfilename}')
+                saveasfilename = tk.filedialog.asksaveasfilename(
+                    parent=root, initialdir='.',
+                    confirmoverwrite=True,  # This is bugged
+                    title='Save STAR file')
+                if type(saveasfilename) is str:
+                    starfile.write(self.data, saveasfilename, overwrite=True)
+                    print(f'Saved to {saveasfilename}')
+                elif saveasfilename == ():
+                    pass
+                else:
+                    print('Warning: did not get appropriate file name.')
+                    print(saveasfilename)
+
+    def remove_point(self, upper_or_lower: int):
+        pointlist = self.pertomopointlists[self.tn][upper_or_lower]
+        if self.i in pointlist and pointlist[self.i]:
+            pointlist[self.i].pop()
+        self.update_model()
 
     def switch_tomogram(self, increment: int):
         tns = sorted(set(self.data['particles']['rlnMicrographName']))
