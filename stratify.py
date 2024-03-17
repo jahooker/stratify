@@ -1,21 +1,27 @@
 #!/lmb/home/jhooker/anaconda3/envs/stratify/bin/python
+'''
+usage:
+
+    stratify.py <tomogram directory> <data.star>
+
+'''
 import os
 import sys
+import glob
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import PyQt5
 import numpy as np
 import mrcfile
 import starfile
+import pandas as pd
+
+if pd.__version__ == '2.1.0':
+    raise Exception(f'This version of pandas ({pd.__version__})'
+                    ' is known to cause issues for starfile!')
 
 LMB = mpl.backend_bases.MouseButton(1)
 RMB = mpl.backend_bases.MouseButton(3)
-
-def fix_particles(df):
-    def f(imagename):
-        parts = imagename.split('/')
-        return parts[parts.index('subtomo') + 1]
-    df['rlnMicrographName'] = df['rlnImageName'].apply(f)
 
 def normalised(v: np.ndarray) -> np.ndarray:
     return v / mag(v)
@@ -25,426 +31,46 @@ def mag(v):
 
 class Stratify:
 
-    cmap = plt.get_cmap('viridis')  # Colormap for FIB damage
+    continuous_cmap = plt.get_cmap('viridis')  # To indicate e.g. FIB damage
+    discrete_cmap   = plt.get_cmap('tab20')    # To indicate e.g. class number
 
-    def __init__(self, data_fn: str, where2look: str = None):
-        self.where2look = where2look.rstrip('/')
-        assert os.path.isdir(self.where2look), f'{self.where2look} is not a directory!'
-        self.data = starfile.read(data_fn)
-        if 'rlnMicrographName' not in self.data['particles']:
-            fix_particles(self.data['particles'])
-        tns = sorted(set(self.data['particles']['rlnMicrographName']))
-        self.tn = tns[0]
-        self.load_particles()
-        self.load_tomogram(self.lookfor(self.tn))
+    def __init__(self, tomograms_directory: str, data: dict = None):
+        self.tomograms_directory = tomograms_directory.rstrip('/')
+        assert os.path.isdir(self.tomograms_directory), f'{self.tomograms_directory} is not a directory!'
+        self.data = data or {}  # data.copy()?
+        self.tomo = 'particles' in self.data and 'rlnTomoName' in self.data['particles']  # Are we using --tomo in RELION?
+        if not self.tomo and 'particles' in self.data \
+        and 'rlnMicrographName' not in self.data['particles']:
+            self.fix_missing_rlnMicrographName()
+
+        plt.rcParams['toolbar'] = 'None'
+        self.tomograms = sorted(glob.glob(f'{self.tomograms_directory}/*.mrc'))
+        self.load_tomogram(self.tomograms[0])
         self.init_models()
         self.init_artists()
-        # Reclaim some keys for our own use
-        plt.rcParams["keymap.fullscreen"].remove('f')  
-        plt.rcParams["keymap.xscale"].remove('k')
-        plt.rcParams["keymap.home"].remove('r')
-        self.cids = [
-            self.fig.canvas.mpl_connect('button_press_event', self.onclick),
-            self.fig.canvas.mpl_connect('key_press_event', self.onkeydown),
-        ]
-        self.draw_particles(self.particles)
-        self.tb = None
-
-    def get_current_particles(self):
-        these = self.data['particles']['rlnMicrographName'] == self.tn
-        return self.data['particles'][these]
-
-    def current_particle_selection(self):
-        return self.data['particles']['rlnMicrographName'] == self.tn
-
-    def load_tomogram(self, fn: str):
-        self.tomogram = mrcfile.read(fn)
-        w, h, d = self.tomogram.shape
-        with mrcfile.open(fn) as mrc:
-            cella = mrc.header.cella
-            x, y, z = np.round(  np.array((cella.x, cella.y, cella.z))
-                               / np.array((d, h, w)), decimals=3)
-            assert x == y == z, "Tomogram pixel spacing is different in X,Y,Z!"
-            self.tomogram_angpix = x
-        print(f'Loaded {fn}')
-
-    def lookfor(self, tn: str):
-        return f'{self.where2look}/{tn}.mrc'
-
-    def load_new_tomogram(self, tn: str):
-        self.tn = tn
-        self.load_tomogram(self.lookfor(tn))
-        self.particles = self.get_current_particles()
-        self.artist.set_data(self.tomogram[:,:,self.i])
-        self.draw_particles(self.particles)
+        self.init_interaction()
+        self.draw_particles()
         self.draw_model()
+        self.draw_ellipse()
+        self.draw_ellipse_control_points()
 
-    def load_particles(self):
-        self.particles = self.data and self.data['particles']
-        if self.particles is not None:
-            if 'rlnMicrographName' not in self.particles:
-                fix_particles(self.particles)
-            these = self.particles['rlnMicrographName'] == self.tn
-            self.particles = self.particles[these]
-
-    def init_artists(self):
-        w, h, d = self.tomogram.shape
-        self.istep = 10
-        self.i = d // 2 // self.istep * self.istep  # Center to the nearest step
-        self.fig = plt.figure('Stratify', figsize=(8, 8 * w / h))
-        ax = self.fig.gca()
-        self.artist  = ax.imshow(self.tomogram[:,:,self.i],
-                                 cmap='gray')
-        self.overlay = ax.imshow(np.zeros((w, h)),
-                                 cmap=self.cmap, alpha=0, vmin=0.0, vmax=1.0)
-        ax.set_xlabel('Y')
-        ax.set_ylabel('Z')
-        hi = self.cmap(1.0)
-        self.markers = (*ax.plot([], [], marker='^', linestyle='', color=hi),
-                        *ax.plot([], [], marker='v', linestyle='', color=hi))
-        self.plane_intersections = ax.plot([], [], [], [], linestyle='-', color=hi)
-        self.scatter = ax.scatter([], [], marker='o', color='white', linewidths=0)
-
-    def init_models(self):
-        tns = sorted(set(self.data['particles']['rlnMicrographName']))
-        self.pertomopointlists = {tn: [{}, {}] for tn in tns}
-        self.pertomomodels = {tn: [None, None] for tn in tns}
-        self.pertomo_model_is_flat = {tn: False for tn in tns}
-
-    def default_model(self):
-        w, h, d = self.tomogram.shape
-        P0 = np.array((0, 0, 1)), np.array((h/2,   w/3, d/2))
-        P1 = np.array((0, 0, 1)), np.array((h/2, 2*w/3, d/2))
-        return P0, P1
-
-    def default_particles(self):
-        w, h, d = self.tomogram.shape
-        step = 25
-        y = np.arange(0, h + 1, step)
-        z = np.arange(0, w + 1, step)
-        yz = np.array(np.meshgrid(y, z)).T
-        x = np.full((len(y), len(z), 1), self.i)
-        xyz = np.dstack((x, yz)).T.reshape(3, -1)
-        N = len(y) * len(z)
-        assert xyz.shape == (3, N)
-        return xyz
-
-    def draw_points(self, points, artist):
-        xy = np.array(points.get(self.i, []))
-        artist.set_data([x for x, y in xy], [y for x, y in xy])
-
-    def draw_particles(self, particles, *, DEBUG=False):
-        if DEBUG:
-            self.scatter.set_alpha(0.5)
-            xyz = self.default_particles()
-        else:
-            # Show all particles within half a step of this slice
-            near = self.istep // 2
-            scale = particles['rlnDetectorPixelSize'] / self.tomogram_angpix
-            these = np.abs(particles['rlnCoordinateX'] * scale - self.i) <= near
-            these_particles = particles[these]
-            N = len(these_particles)
-            print(f'{N} particles within {near} px of slice {self.i}')
-            xyz = np.array((these_particles['rlnCoordinateX'],
-                            these_particles['rlnCoordinateY'],
-                            these_particles['rlnCoordinateZ'])) \
-                * scale[these].to_numpy().reshape(1, N)
-            assert xyz.shape == (3, N)
-
-        # Position scatter points
-        self.scatter.set_offsets(xyz[[1,2],:].T)
-
-        # Colour scatter points
-        if self.pertomomodels[self.tn][0] is None \
-        or self.pertomomodels[self.tn][1] is None:
-            self.scatter.set_color('white')
-        else:
-            nanometers = self.tomogram_angpix / 10
-            prox = self.surface_proximity(xyz.T) * nanometers
-            self.scatter.set_color(self.cmap(1 - prox / 50))
-
-    def onclick(self, event):
-        p = event.xdata, event.ydata
-        pl0, pl1 = self.pertomopointlists[self.tn]
-        if event.button == LMB:
-            self.add_point(p, pl0)
-            self.draw_points(pl0, self.markers[0])
-        if event.button == RMB:
-            self.add_point(p, pl1)
-            self.draw_points(pl1, self.markers[1])
-
-    def add_point(self, point, pointlist):
-        if self.i in pointlist:
-            pointlist[self.i].append(point)
-        else:
-            pointlist[self.i] = [point]
-
-    def changeslice(self, newi: int):
-        w, h, d = self.tomogram.shape
-        if not 0 <= newi < d: return
-        self.i = newi
-        self.artist.set_data(self.tomogram[:,:,self.i])
-        print(f'Slice {self.i}/{d}')
-        self.draw_model()
-
-    def flatten_model(self):
-        self.pertomo_model_is_flat[self.tn] = True
-        if self.pertomomodels[self.tn][0] is None \
-        or self.pertomomodels[self.tn][1] is None: return
-        (n0, c0), (n1, c1) = self.pertomomodels[self.tn]
-        n = (n0 + n1) / 2  # Combine top and bottom normals
-        self.pertomomodels[self.tn] = (n, c0), (n, c1)
-
-    def unflatten_model(self):
-        self.pertomo_model_is_flat[self.tn] = False
-        self.update_model()
-        # Rather than recalculate the model,
-        # it would be cheaper to simply recall it from before we flattened it.
-
-    def update_model(self):
-        # if self.pertomomodels[self.tn][0] is None and self.pertomomodels[self.tn][1] is None:
-        #     self.pertomomodels[self.tn][0], self.pertomomodels[self.tn][1] = self.default_model()
-        P0 = self.fit_plane(self.pertomopointlists[self.tn][0])
-        P1 = self.fit_plane(self.pertomopointlists[self.tn][1])
-        self.pertomomodels[self.tn] = P0, P1
-        if self.pertomo_model_is_flat[self.tn]:
-            self.flatten_model()
-        self.draw_plane_intersection(self.pertomomodels[self.tn][0], self.plane_intersections[0])
-        self.draw_plane_intersection(self.pertomomodels[self.tn][1], self.plane_intersections[1])
-
-    @staticmethod
-    def tilt(plane):
-        if plane is not None:
-            v, _ = plane
-            return np.arccos(np.abs(np.dot(v, np.array((0, 0, 1)))))
-
-    def print_model(self):
-        a, b = map(self.tilt, self.pertomomodels[self.tn])
-        if a is None and b is None: return
-        if self.pertomo_model_is_flat[self.tn] and a is not None and b is not None:
-            assert a == b, "Top and bottom planes should be parallel, but aren't!"
-            print(f'Lamella is tilted by {np.degrees(a):.1f}°')
-        else:
-            if a is not None:
-                print(f'Top surface of lamella is tilted by {np.degrees(a):.1f}°')
-            if b is not None:
-                print(f'Bottom surface of lamella is tilted by {np.degrees(b):.1f}°')
-        if a is not None and b is not None:
-            thickness = self.lamella_thickness()
-            print(f'Lamella thickness: {int(thickness)} px'
-                  f' = {int(thickness * self.tomogram_angpix / 10)} nm')
-
-    def draw_model(self):
-        self.draw_points(self.pertomopointlists[self.tn][0], self.markers[0])
-        self.draw_points(self.pertomopointlists[self.tn][1], self.markers[1])
-        self.draw_plane_intersection(self.pertomomodels[self.tn][0], self.plane_intersections[0])
-        self.draw_plane_intersection(self.pertomomodels[self.tn][1], self.plane_intersections[1])
-        self.draw_overlay()
-
-    def draw_overlay(self):
-        w, h, d = self.tomogram.shape
-        if self.pertomomodels[self.tn][0] is None \
-        or self.pertomomodels[self.tn][1] is None:
-            self.overlay.set_data(np.zeros((w, h)))
-            self.overlay.set_alpha(0)
-            return
-        yz = np.array(np.meshgrid(np.arange(h), np.arange(w))).T
-        x = np.full((h, w, 1), self.i)
-        xyz = np.dstack((x, yz))
-        nanometers = self.tomogram_angpix / 10
-        prox = self.surface_proximity(xyz)
-        self.overlay.set_alpha(0.2)
-        self.overlay.set_data(1 - prox.T * nanometers / 50)
-
-    def surface_proximity(self, xyz):
-        ''' How close (in px) to the lamella surface are the particles?
-        '''
-        assert xyz.shape[-1] == 3, xyz.shape
-        d0 = d1 = np.zeros(xyz.shape[:-1])
-        if self.pertomomodels[self.tn][0] is not None:
-            n0, c0 = self.pertomomodels[self.tn][0]
-            d0 = np.dot(xyz - c0, n0)
-        if self.pertomomodels[self.tn][1] is not None:
-            n1, c1 = self.pertomomodels[self.tn][1]
-            d1 = np.dot(c1 - xyz, n1)
-        return np.minimum(d0, d1)
-
-    def lamella_thickness(self):
-        ''' How thick (in px) is the lamella
-            at the midpoint of our upper and lower centroids?
-        '''
-        if self.pertomomodels[self.tn][0] is None \
-        or self.pertomomodels[self.tn][1] is None: return
-        (n0, c0), (n1, c1) = self.pertomomodels[self.tn]
-        c = (c0 + c1) / 2
-        c2c0 = n0 * np.dot(n0, c - c0)
-        c2c1 = n1 * np.dot(n1, c - c1)
-        return mag(c2c0 - c2c1)
-
-    def onkeydown(self, event):
-        # NOTE Don't clobber default keypress callbacks!
-        # https://matplotlib.org/stable/users/explain/interactive.html#navigation-keyboard-shortcuts
-        match event.key:
-            case 'up' | 'pageup' | 'k':
-                self.changeslice(self.i + self.istep)
-                self.draw_model()
-                self.draw_particles(self.particles)
-            case 'down' | 'pagedown' | 'j':
-                self.changeslice(self.i - self.istep)
-                self.draw_model()
-                self.draw_particles(self.particles)
-            case 'u':
-                # Remove last upper point added on this slice
-                self.remove_point(0)
-                self.draw_model()
-                self.draw_particles(self.particles)
-            case 'U':
-                # Remove last lower point added on this slice
-                self.remove_point(1)
-                self.draw_model()
-                self.draw_particles(self.particles)
-            case 'r':  # Reload model
-                self.update_model()
-                self.draw_model()
-                self.print_model()
-                self.draw_particles(self.particles)
-            case 'f':  # Flatten model
-                if not self.pertomo_model_is_flat[self.tn]:
-                    self.flatten_model()
-                    print('Model flattened.')
-                else:
-                    self.unflatten_model()
-                    print('Model unflattened.')
-                self.draw_model()
-                self.print_model()
-                self.draw_particles(self.particles)
-            case '>':
-                self.switch_tomogram(+1)
-            case '<':
-                self.switch_tomogram(-1)
-            case 'd':
-                self.write_depth_to_data()
-                self.display_depth_histogram()
-            case 'w':
-                self.write_depth_to_data()
-                fn, _ = PyQt5.QtWidgets.QFileDialog.getSaveFileName(
-                    self.fig.canvas.parent(), caption="Save STAR file")
-                if not fn:
-                    pass
-                elif type(fn) is str:
-                    starfile.write(self.data, fn, overwrite=True)
-                    print(f'Saved to {fn}')
-                else:
-                    print('Warning: could not interpret file name.')
-                    print(fn)
-
-    def remove_point(self, upper_or_lower: int):
-        pointlist = self.pertomopointlists[self.tn][upper_or_lower]
-        if self.i in pointlist and pointlist[self.i]:
-            pointlist[self.i].pop()
-        self.update_model()
-
-    def switch_tomogram(self, increment: int):
-        tns = sorted(set(self.data['particles']['rlnMicrographName']))
-        i = tns.index(self.tn)
-        self.tn = tns[(i + increment) % len(tns)]
-        self.load_new_tomogram(self.tn)
-
-    def write_depth_to_data(self):
-        particles = self.get_current_particles()
-        N = len(particles)
-        px = particles['rlnDetectorPixelSize'] \
-            .to_numpy().reshape(N, 1)  / self.tomogram_angpix
-        xyz = np.array(particles[['rlnCoordinateX',
-                                    'rlnCoordinateY',
-                                    'rlnCoordinateZ']]) * px
-        if 'Depth' not in self.data['particles']:
-            self.data['particles']['Depth'] = np.NAN
-        these = self.current_particle_selection()
-        nanometers = self.tomogram_angpix / 10
-        self.data['particles'].loc[these, 'Depth'] \
-            = self.surface_proximity(xyz) * nanometers
-
-    def display_depth_histogram(self):
-        particles = self.get_current_particles()
-        N = len(particles)
-        fig = plt.figure('Depth distribution')
-        fig.gca().hist(particles['Depth'], bins=N // 25)
-        plt.show()
-
-    def draw_plane_intersection(self, vc, artist):
-        # https://en.wikipedia.org/wiki/Plane–plane_intersection
-        if vc is None:
-            artist.set_data([], [])
-            return
-        v, c = vc
-        u = np.array((1, 0, 0))
-        uxv = np.cross(u, v)
-        h1 = self.i
-        h2 = np.dot(v, c)
-        uv = np.dot(u, v)
-        c1 = (h1 - h2 * uv) / (1 - uv ** 2)
-        c2 = (h2 - h1 * uv) / (1 - uv ** 2)
-        l = np.linspace(-1000, +1000, 2).reshape(-1, 1)
-        r = u * c1 + v * c2 + uxv * l
-        artist.set_data(r[:,1], r[:,2])
-
-    @staticmethod
-    def fit_plane(points: dict):
-        points3d = []
-        for x, points2d in points.items():
-            points3d.extend((x, y, z) for y, z in points2d)
-        if len(points3d) < 3: return  # Not enough points to determine lamella tilt
-        if len(points) < 2: return  # Points must be made over at least two slices
-        xyz = np.array(points3d).T
-
-        # https://math.stackexchange.com/questions/99299/best-fitting-plane-given-a-set-of-points
-        centroid = np.mean(xyz, axis=1, keepdims=True)
-        U, S, Vh = np.linalg.svd(xyz - centroid)
-        normal = normalised(U[:,-1])
-        # Make normal point "up"
-        normal *= np.sign(np.dot(normal, np.array((0, 0, 1))))
-        return normal.reshape(3), centroid.reshape(3)
-
-    def execute(self):
-        plt.ion()
-        plt.tight_layout()
-        plt.show(block=True)
-
-
-def cell(tomogram_filename):
-    tomogram = mrcfile.read(tomogram_filename)
-    w, h, d = tomogram.shape
-    fig, ax = plt.subplots(figsize=(12, 12 * h / d))
-    i = w // 2 // 10 * 10
-    artist = ax.imshow(tomogram[i,:,:], cmap='gray')
-
-    def changeslice(newi):
-        nonlocal i
-        if not (0 <= newi < tomogram.shape[0]): return
-        i = newi
-        artist.set_data(tomogram[i,:,:])
-        print(f'Slice {i}/{tomogram.shape[0]}')
-        setline()
-        draw_ellipse()
-
-    points = {}
-    line, = ax.plot([], [], marker='o', linestyle='', color='blue')
-    ellipse, = ax.plot([], [], 'r.')
-
-    def setline():
-        nonlocal i
-        xy = points[i] if i in points else []
+    def draw_ellipse_control_points(self):
+        xy = self.ellipse_control_points[self.tn][self.i] \
+        if self.tn in self.ellipse_control_points \
+        and self.i in self.ellipse_control_points[self.tn] else []
+        line = self.ellipse_control_points_line
         line.set_data([x for x, y in xy], [y for x, y in xy])
 
-    def draw_ellipse():
-        nonlocal i
-        if i not in points:
-            ellipse.set_data([], [])
+    def draw_ellipse(self):
+        if self.tn not in self.ellipse_control_points \
+        or self.i  not in self.ellipse_control_points[self.tn] \
+        or len(self.ellipse_control_points[self.tn][self.i]) < 4:
+            self.ellipse_line.set_data([], [])
             return
+        ctrl_pts = self.ellipse_control_points[self.tn][self.i]
         # Fit ellipse
-        X = np.array([x for x, y in points[i]]).reshape(-1, 1)
-        Y = np.array([y for x, y in points[i]]).reshape(-1, 1)
+        X = np.array([x for x, y in ctrl_pts]).reshape(-1, 1)
+        Y = np.array([y for x, y in ctrl_pts]).reshape(-1, 1)
         A = np.hstack([X**2, X * Y, Y**2, X, Y])
         b = np.ones_like(X)
         soln = np.linalg.lstsq(A, b, rcond=None)[0].squeeze()
@@ -455,10 +81,11 @@ def cell(tomogram_filename):
         xo, yo = ((2 * C * D - B * E) / B2m4AC,
                   (2 * A * E - B * D) / B2m4AC)
         print(f'The ellipse is centered at {xo, yo}')
+        w, h, d = self.tomogram.shape
         if not (0 <= xo < h) or not (0 <= yo < d):
             print('Ellipse center lies out of image.')
         L = 2 * (A * E ** 2 + C * D ** 2 - B * D * E + B2m4AC * F)
-        R = np.sqrt((A - C) ** 2 + B ** 2)
+        R =  np.sqrt((A - C) ** 2 + B ** 2)
         a = -np.sqrt(L * (A + C + R)) / B2m4AC
         b = -np.sqrt(L * (A + C - R)) / B2m4AC
         if a < b: a, b = b, a
@@ -484,36 +111,649 @@ def cell(tomogram_filename):
         #               gi(f(x, y), g(x, y)) = y
         x = a * np.cos(t)
         y = b * np.sin(t)
-        ellipse.set_data(fi(x, y), gi(x, y))
+        self.ellipse_line.set_data(fi(x, y), gi(x, y))
 
-    def onclick(event):
-        p = event.xdata, event.ydata
-        if event.button == LMB:
-            if i in points:
-                points[i].append(p)
+    def fix_missing_rlnMicrographName(self):
+        def infer_micrographname(imagename):
+            parts = imagename.split('/')
+            return parts[parts.index('subtomo') + 1]
+        self.data['particles']['rlnMicrographName'] \
+            = self.data['particles']['rlnImageName'].apply(infer_micrographname)
+
+    @property
+    def optics(self):
+        return self.data['optics']
+
+    @property
+    def particles(self):
+        return self.data['particles']
+
+    @property
+    def TomoNameKey(self) -> str:
+        return 'rlnTomoName' if self.tomo else 'rlnMicrographName'
+
+    def init_interaction(self):
+        # Reclaim some keys for our own use
+        plt.rcParams["keymap.save"].remove('s')
+        plt.rcParams["keymap.save"].remove('ctrl+s')
+        plt.rcParams["keymap.fullscreen"].remove('f')  
+        plt.rcParams["keymap.xscale"].remove('k')
+        plt.rcParams["keymap.home"].remove('r')
+        plt.rcParams["keymap.yscale"].remove('l')
+        plt.rcParams["keymap.quit"].remove('q')
+        self.cids = [
+            self.fig.canvas.mpl_connect('button_press_event', self.onclick),
+            self.fig.canvas.mpl_connect('key_press_event', self.onkeydown),
+            self.fig.canvas.mpl_connect('scroll_event', self.onscroll),
+        ]
+        self.PRIMED2QUIT = False
+
+    def get_current_particles(self):
+        these = self.data['particles'][self.TomoNameKey] == self.tn
+        return self.data['particles'][these]
+
+    def current_particle_selection(self):
+        if self.data:
+            return self.data['particles'][self.TomoNameKey] == self.tn
+
+    def fn2tn(self, fn):
+        return fn.split('/')[-1].removesuffix('.mrc')
+
+    def tn2fn(self, tn):
+        return f'{self.tomograms_directory}/{tn}.mrc'
+
+    def load_tomogram(self, fn: str):
+        self.tn = self.fn2tn(fn)
+        self.tomogram = mrcfile.read(fn)
+        w, h, d = self.tomogram.shape
+        with mrcfile.open(fn) as mrc:
+            cella = mrc.header.cella
+            x, y, z = np.round(  np.array((cella.x, cella.y, cella.z))
+                               / np.array((d, h, w)), decimals=3)
+            assert x == y == z, "Tomogram pixel spacing is different in X,Y,Z!"
+            self.tomogram_angpix = x
+        i = self.tomograms.index(fn)
+        if self.data:
+            n = self.current_particle_selection().value_counts().get(True, 0)
+            print(f'Loaded tomogram {i+1}/{len(self.tomograms)} ({self.tn}) ' \
+                f'with {n} particles.')
+        else:
+            print(f'Loaded tomogram {i+1}/{len(self.tomograms)} ({self.tn}).')
+
+    def load_new_tomogram(self, fn: str):
+        self.load_tomogram(fn)
+        self.draw_slice()
+        self.draw_particles()
+        self.draw_model()
+
+    def init_artists(self, viewaxis: int = 2, istep: int = 1):
+        self.viewaxis = viewaxis
+        assert self.viewaxis in range(3)
+        self.istep = istep
+        self.i = self.tomogram.shape[self.viewaxis] // 2 // self.istep * self.istep  # Center to the nearest step
+        img = self.slice_tomogram()
+        self.figwidth = 6
+        w, h = img.shape
+        self.fig = plt.figure('Stratify', figsize=(self.figwidth, self.figwidth * w/h))
+        ax = self.fig.gca()
+        vmin, vmax = self.clim(img)
+        self.artist  = ax.imshow(img, interpolation='none',
+                                 cmap='gray', vmin=vmin, vmax=vmax)
+        self.overlay = ax.imshow(np.zeros((w, h)),
+                                 cmap=self.continuous_cmap, alpha=0.0, vmin=0.0, vmax=1.0)
+        xlabel, ylabel = ('XY', 'XZ', 'YZ')[self.viewaxis]
+        ax.set_xticks(())
+        ax.set_yticks(())
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel(ylabel)
+        hi = self.continuous_cmap(1.0)
+        self.plane_intersections = ax.plot([], [], [], [], linestyle='-', color=hi)
+        self.markers = (*ax.plot([], [], marker='^', markersize=8, linestyle='', color=hi),
+                        *ax.plot([], [], marker='v', markersize=8, linestyle='', color=hi))
+        self.scatter = ax.scatter([], [], marker='o', s=100, color='white', linewidths=1)
+        # Ellipse mode
+        self.ellipse_line,                = ax.plot([], [], 'r-')
+        self.ellipse_control_points_line, = ax.plot([], [], marker='o', linestyle='', color='blue')
+
+    def slice_tomogram(self):
+        match self.viewaxis:
+            case 0: return self.tomogram[self.i,:,:]
+            case 1: return self.tomogram[:,self.i,:]
+            case 2: return self.tomogram[:,:,self.i]
+
+    def init_models(self):
+        tns = [self.fn2tn(fn) for fn in self.tomograms]
+        self.pertomopointlists = {tn: [{}, {}] for tn in tns}
+        self.pertomomodels = {tn: [None, None] for tn in tns}
+        self.pertomo_model_is_flat = {tn: False for tn in tns}
+        # TODO Add ability to save & load point lists
+        if 'surfaces' in self.data:
+            for _, row in self.data['surfaces'].iterrows():
+                tn = row['Tomogram']
+                face = {'Upper': 0, 'Lower': 1}.get(row['SurfaceType'])
+                n, c = (np.array(eval(v)) for v in (row['Normal'], row['Centroid']))
+                if tn in self.pertomomodels:
+                    self.pertomomodels[tn][face] = n, c
+
+        # Ellipse mode
+        self.ELLIPSE_MODE = False
+        self.ellipse_control_points = {}
+
+    def default_model(self):
+        w, h, d = self.tomogram.shape
+        P0 = np.array((0, 0, 1)), np.array((h/2, d/2,   w/3))
+        P1 = np.array((0, 0, 1)), np.array((h/2, d/2, 2*w/3))
+        return P0, P1
+
+    def default_particles(self):
+        w, h, d = self.tomogram.shape
+        step = 25
+        y = np.arange(0, h + 1, step)
+        z = np.arange(0, w + 1, step)
+        yz = np.array(np.meshgrid(y, z)).T
+        x = np.full((len(y), len(z), 1), self.i)
+        xyz = np.dstack((x, yz)).T.reshape(3, -1)
+        N = len(y) * len(z)
+        assert xyz.shape == (3, N)
+        return xyz
+
+    def draw_points(self, points, artist):
+        if self.viewaxis == 2 \
+        and self.i in points and points[self.i]:
+            xy = np.array(points[self.i]).T
+            artist.set_data(xy[0], xy[1])
+        else:
+            artist.set_data((), ())
+
+    def draw_particles(self, *, LATTICE=False, COLOR_RANDOMLY=False):
+
+        # self.scatter.set_offsets([[],[]])
+        # self.scatter.set_color([[],[]])
+        # self.scatter.set_alpha([[],[]])
+
+        if LATTICE:
+            xyz = self.default_particles()
+        elif 'particles' not in self.data:
+            return
+        else:
+            # Show all particles within 5 pixels of this slice
+            hownear = 5
+            these = self.near_current_slice(hownear)
+            particles2render = self.particles[these]
+            N = len(particles2render)
+            # print(f'{N} particles within {hownear} px of slice {self.i}')
+            scale = self.per_particle_scale()[these]
+            xyz = scale * np.array((particles2render['rlnCoordinateX'],
+                                    particles2render['rlnCoordinateY'],
+                                    particles2render['rlnCoordinateZ']))
+            assert xyz.shape == (3, N)
+
+        # Position scatter points
+        self.scatter.set_offsets(xyz[((0,1), (0,2), (1,2))[self.viewaxis],:].T)
+
+        # Colour scatter points
+        if COLOR_RANDOMLY:
+            self.scatter.set_color(self.random_colors(N))
+        elif 'particles' in self.data and 'rlnClassNumber' in self.particles:
+            i = self.particles[these]['rlnClassNumber'] - 1
+            colors = self.discrete_cmap(i % len(self.discrete_cmap.colors))
+            self.scatter.set_color(colors)
+            self.scatter.set_edgecolor(colors)
+        elif not all(x is None for x in self.current_model):
+            nanometers = self.tomogram_angpix / 10
+            prox = self.surface_proximity(xyz.T, self.tn) * nanometers
+            self.scatter.set_color(self.continuous_cmap(1 - prox / 50))
+        else:
+            self.scatter.set_color('white')
+
+        # Set alpha
+        if LATTICE:
+            self.scatter.set_alpha(0.5)
+        else:
+            # NOTE Rather than using self.scatter.set_alpha, which can be problematic,
+            # we just modify the alpha channel and use self.scatter.set_color
+            x = np.abs(particles2render[self.rlnCoordinate()] * scale - self.i).to_numpy()
+            colors = self.scatter.get_facecolor()
+            if colors.shape[0] == 1:
+                colors = colors.repeat(N).reshape(N, 4)
+            colors[:,3] = np.clip(1 - x / 5, 0, 1)
+            self.scatter.set_color((0,0,0,0))
+            self.scatter.set_edgecolor(colors)
+
+    def random_colors(self, N):
+        return np.clip(np.random.randn(N, 3) / 3 + 0.5, 0, 1)
+
+    def near_current_slice(self, hownear):
+        scale = self.per_particle_scale()
+        return self.current_particle_selection() & (
+            np.abs(self.particles[self.rlnCoordinate()] * scale - self.i) <= hownear)
+
+    def rlnCoordinate(self):
+        return ('rlnCoordinateZ', 'rlnCoordinateY', 'rlnCoordinateX')[self.viewaxis]
+
+    @property
+    def current_model(self):
+        return self.pertomomodels[self.tn]
+
+    @current_model.setter
+    def current_model(self, value):
+        self.pertomomodels[self.tn] = value
+
+    def onclick(self, event):
+
+        p = event.xdata, event.ydata  # Canvas coordinates
+
+        if self.ELLIPSE_MODE:
+            if event.button == LMB:
+                if self.tn not in self.ellipse_control_points:
+                    self.ellipse_control_points[self.tn] = {}
+                if self.i not in self.ellipse_control_points[self.tn]:
+                    self.ellipse_control_points[self.tn][self.i] = []
+                ctrl_pts = self.ellipse_control_points[self.tn][self.i]
+                ctrl_pts.append(p)
+                self.draw_ellipse()
+                self.draw_ellipse_control_points()
+
+        else:
+            pl0, pl1 = self.pertomopointlists[self.tn]
+            if event.button == LMB:
+                self.add_point(p, pl0)
+                self.draw_points(pl0, self.markers[0])
+            if event.button == RMB:
+                self.add_point(p, pl1)
+                self.draw_points(pl1, self.markers[1])
+            self.defuse_quit()
+
+
+    def onscroll(self, event):
+        # NOTE Scroll wheel inverted
+        match event.button:
+            case 'up':
+                self.decrement_slice()
+            case 'down':
+                self.increment_slice()
+        self.defuse_quit()
+
+    def add_point(self, point, pointlist):
+        if self.i in pointlist:
+            pointlist[self.i].append(point)
+        else:
+            pointlist[self.i] = [point]
+
+    def change_slice(self, newi: int):
+        if not 0 <= newi < self.tomogram.shape[self.viewaxis]: return
+        self.i = newi
+        self.draw_slice()
+        # print(f'Slice {self.i}/{d}')
+        self.draw_model()
+        self.draw_ellipse()
+        self.draw_ellipse_control_points()
+
+    def draw_slice(self):
+        img = self.slice_tomogram()
+        self.artist.set_data(img)
+        self.artist.set_clim(self.clim(img))
+        w, h = img.shape
+        self.artist.set_extent((0 - 0.5, h - 0.5, w - 0.5, 0 - 0.5))
+
+    def change_viewaxis(self, to=None):
+        self.viewaxis = (self.viewaxis + 1) % 3 if to is None else to
+        self.i = int(np.clip(self.i, 0, self.tomogram.shape[self.viewaxis] - 1))
+        self.reshape_window()
+        self.draw_slice()
+        self.draw_model()
+        self.draw_particles()
+
+    def reshape_window(self):
+        img = self.slice_tomogram()
+        w, h = img.shape
+        self.fig.set_size_inches(self.figwidth, self.figwidth * w/h)
+
+    def clim(self, img):
+        # mu = self.tomogram.mean()
+        # sigma = self.tomogram.std()
+        # return mu - 6 * sigma, mu + 6 * sigma
+        return -200, +200
+
+    def flatten_model(self):
+        self.pertomo_model_is_flat[self.tn] = True
+        if self.current_model[0] is None \
+        or self.current_model[1] is None: return
+        (n0, c0), (n1, c1) = self.current_model
+        n = (n0 + n1) / 2  # Combine top and bottom normals
+        self.current_model = (n, c0), (n, c1)
+
+    def unflatten_model(self):
+        self.pertomo_model_is_flat[self.tn] = False
+        self.update_model()
+        # Rather than recalculate the model,
+        # it would be cheaper to simply recall it from before we flattened it.
+
+    def update_model(self, *, DEBUG=False):
+        # if self.current_model[0] is None and self.current_model[1] is None:
+        if DEBUG:
+            self.current_model = self.default_model()
+        else:
+            P0 = self.fit_plane(self.pertomopointlists[self.tn][0])
+            P1 = self.fit_plane(self.pertomopointlists[self.tn][1])
+            self.current_model = P0, P1
+            if self.pertomo_model_is_flat[self.tn]:
+                self.flatten_model()
+        self.draw_plane_intersection(self.current_model[0], self.plane_intersections[0])
+        self.draw_plane_intersection(self.current_model[1], self.plane_intersections[1])
+
+    @staticmethod
+    def tilt(plane):
+        n, _ = plane
+        return np.arccos(np.abs(np.dot(n, np.array((0, 0, 1)))))
+
+    def print_model(self):
+        a, b = map(lambda x: None if x is None else self.tilt(x), self.current_model)
+        if a is None and b is None: return
+        if self.pertomo_model_is_flat[self.tn] and a is not None and b is not None:
+            assert a == b, "Top and bottom planes should be parallel, but aren't!"
+            print(f'Lamella is tilted by {np.degrees(a):.1f}°')
+        else:
+            if a is not None:
+                print(f'Top surface of lamella is tilted by {np.degrees(a):.1f}°')
+            if b is not None:
+                print(f'Bottom surface of lamella is tilted by {np.degrees(b):.1f}°')
+        if a is not None and b is not None:
+            thickness = self.lamella_thickness()
+            print(f'Lamella thickness: {int(thickness)} px'
+                  f' = {int(thickness * self.tomogram_angpix / 10)} nm')
+
+    def draw_model(self):
+        self.draw_points(self.pertomopointlists[self.tn][0], self.markers[0])
+        self.draw_points(self.pertomopointlists[self.tn][1], self.markers[1])
+        self.draw_plane_intersection(self.current_model[0], self.plane_intersections[0])
+        self.draw_plane_intersection(self.current_model[1], self.plane_intersections[1])
+        self.draw_overlay()
+
+    def draw_overlay(self):
+        img = self.slice_tomogram()
+        w, h = img.shape
+        if self.current_model[0] is None \
+        or self.current_model[1] is None \
+        or self.viewaxis != 2:
+            self.overlay.set_data(np.zeros((h, w)))
+            self.overlay.set_alpha(0)
+            return
+        yz = np.array(np.meshgrid(np.arange(h), np.arange(w))).T
+        x = np.full((h, w, 1), self.i)
+        xyz = np.dstack((x, yz))
+        nanometers = self.tomogram_angpix / 10
+        prox = self.surface_proximity(xyz, self.tn)
+        self.overlay.set_alpha(0.2)
+        self.overlay.set_data(1 - prox.T * nanometers / 50)
+
+    def surface_proximity(self, xyz, tn):
+        ''' How close (in px) to the lamella surface are the particles?
+        '''
+        assert xyz.shape[-1] == 3, xyz.shape
+        d0 = d1 = np.ones(xyz.shape[:-1]) * np.inf
+        model = self.pertomomodels[tn]
+        if model[0] is not None:
+            n0, c0 = model[0]
+            d0 = np.dot(xyz - c0, n0)
+        if model[1] is not None:
+            n1, c1 = model[1]
+            d1 = np.dot(c1 - xyz, n1)
+        return np.minimum(d0, d1)
+
+    def lamella_thickness(self):
+        ''' How thick (in px) is the lamella
+            at the midpoint of our upper and lower centroids?
+        '''
+        if self.current_model[0] is None \
+        or self.current_model[1] is None: return
+        (n0, c0), (n1, c1) = self.current_model
+        c = (c0 + c1) / 2
+        c2c0 = n0 * np.dot(n0, c - c0)
+        c2c1 = n1 * np.dot(n1, c - c1)
+        return mag(c2c0 - c2c1)
+
+    def increment_slice(self):
+        self.change_slice(self.i + self.istep)
+        self.draw_model()
+        self.draw_particles()
+    
+    def decrement_slice(self):
+        self.change_slice(self.i - self.istep)
+        self.draw_model()
+        self.draw_particles()
+
+    def onkeydown(self, event):
+        # NOTE Don't clobber default keypress callbacks!
+        # https://matplotlib.org/stable/users/explain/interactive.html#navigation-keyboard-shortcuts
+        match event.key:
+            case 'R':  # i.e. shift+r
+                self.reshape_window()
+            case '=' | '+':
+                self.figwidth += 1
+                self.reshape_window()
+            case '-' | '_':
+                self.figwidth -= 1
+                self.reshape_window()
+            case 'q':
+                self.maybe_quit()
+            case 'up' | 'pageup':
+                self.increment_slice()
+            case 'down' | 'pagedown':
+                self.decrement_slice()
+            case 'x':
+                self.change_viewaxis()
+            case 'u':
+                # Remove last upper point added on this slice
+                self.remove_point(0)
+                self.draw_model()
+                self.draw_particles()
+            case 'U':
+                # Remove last lower point added on this slice
+                self.remove_point(1)
+                self.draw_model()
+                self.draw_particles()
+            case 'r':  # Reload model
+                self.update_model()
+                self.draw_model()
+                self.print_model()
+                self.draw_particles()
+            case 'X':  # Delete model
+                raise NotImplementedError()
+            case 'f':  # Flatten/unflatten model
+                self.toggle_flat_model()
+                self.draw_model()
+                self.print_model()
+                self.draw_particles()
+            case '1':
+                self.switch_tomogram(-1)
+            case '2':
+                self.switch_tomogram(+1)
+            case 'h':
+                self.write_depth_to_data()
+                self.display_depth_histogram()
+            case 'ctrl+s':
+                self.save()
+            case 'e':  # Toggle ellipse mode
+                self.ELLIPSE_MODE = not self.ELLIPSE_MODE
+                if self.ELLIPSE_MODE:
+                    self.change_viewaxis(0)
+                self.draw_ellipse()
+        if event.key != 'q':
+            self.defuse_quit()
+
+    def save(self):
+        self.write_depth_to_data()
+        self.write_surface_models_to_data()
+        fn, _ = PyQt5.QtWidgets.QFileDialog.getSaveFileName(
+            self.fig.canvas.parent(), caption="Save data to STAR file")
+        if not fn:
+            pass
+        elif type(fn) is str:
+            starfile.write(self.format_data(), fn, overwrite=True)
+            print(f'Saved to {fn}')
+        else:
+            print(f'Warning: could not interpret file name: "{fn}"')
+
+    def maybe_quit(self):
+        if self.PRIMED2QUIT:
+            plt.close(self.fig)
+        else:
+            self.prime_quit()
+
+    def prime_quit(self):
+        print('Really quit? (q to confirm)')
+        self.PRIMED2QUIT = True
+
+    def defuse_quit(self):
+        self.PRIMED2QUIT = False
+
+    def format_data(self):
+        data = self.data.copy()
+        for block in data.values():
+            for colname in block.keys():
+                for i, item in enumerate(block[colname]):
+                    if isinstance(item, np.ndarray):
+                        block[colname][i] = self.format_array(item)
+        return data
+
+    def toggle_flat_model(self):
+        if not self.pertomo_model_is_flat[self.tn]:
+            self.flatten_model()
+            print('Model flattened.')
+        else:
+            self.unflatten_model()
+            print('Model unflattened.')
+
+    def remove_point(self, upper_or_lower: int):
+        pointlist = self.pertomopointlists[self.tn][upper_or_lower]
+        if self.i in pointlist and pointlist[self.i]:
+            pointlist[self.i].pop()
+        self.update_model()
+
+    def switch_tomogram(self, increment: int):
+        fns = self.tomograms
+        i = fns.index(self.tn2fn(self.tn))
+        self.tn = fns[(i + increment) % len(fns)]
+        self.load_new_tomogram(self.tn)
+
+    def write_depth_to_data(self):
+        particles = self.particles
+        scale = self.per_particle_scale()[:,None]
+        xyz = scale * np.array(particles[['rlnCoordinateX',
+                                          'rlnCoordinateY',
+                                          'rlnCoordinateZ']])
+        if 'Depth' not in self.data['particles']:
+            self.data['particles']['Depth'] = np.inf
+        nanometers = self.tomogram_angpix / 10
+        for tn in map(self.fn2tn, self.tomograms):
+            these = self.data['particles'][self.TomoNameKey] == tn
+            self.data['particles'].loc[these, 'Depth'] \
+                = self.surface_proximity(xyz[these], tn) * nanometers
+
+    def per_particle_scale(self):
+        N = len(self.particles)
+        if self.tomo:
+            if 'optics' not in self.data:
+                scale = 1
+                print(f'Warning: no optics block. Scale set to {scale}.')
             else:
-                points[i] = [p]
-            setline()
+                scale = self.optics['rlnImagePixelSize'][0] \
+                    / self.optics['rlnTomoSubtomogramBinning'][0] / self.tomogram_angpix
+            return scale * np.ones(N)
+        else:
+            return self.particles['rlnDetectorPixelSize'] \
+                .to_numpy().reshape(N) / self.tomogram_angpix
 
-    def onkeydown(event):
-        nonlocal i
-        if event.key == 'up':
-            changeslice(i + 10)
-        if event.key == 'down':
-            changeslice(i - 10)
-        if event.key == '0':  # Print
-            if i in points and len(points[i]) >= 4:
-                draw_ellipse()
+    def write_surface_models_to_data(self):
 
-    cids = [
-        fig.canvas.mpl_connect('button_press_event', onclick),
-        fig.canvas.mpl_connect('key_press_event', onkeydown),
-    ]
+        def models():
+            for tn, (upper, lower) in self.pertomomodels.items():
+                match upper:
+                    case n, c: yield tn, 'Upper', n, c
+                match lower:
+                    case n, c: yield tn, 'Lower', n, c
 
-    plt.ion()
-    plt.show(block=True)
+        tn, st, n, c = zip(*models())
+        surfaces = {'Tomogram': tn, 'SurfaceType': st, 'Normal': n, 'Centroid': c}
+        self.data['surfaces'] = pd.DataFrame(surfaces)
+
+    @staticmethod
+    def format_array(arr: np.ndarray, separator=',', precision=6):
+        spec = f'.{precision}f'
+        return f'[{separator.join(format(x, spec) for x in arr)}]'
+
+    def display_depth_histogram(self):
+        particles = self.get_current_particles()
+        N = len(particles)
+        fig = plt.figure('Depth distribution')
+        fig.gca().hist(particles['Depth'], bins=N // 25)
+        plt.show()
+
+    def draw_plane_intersection(self, vc, artist):
+        # https://en.wikipedia.org/wiki/Plane–plane_intersection
+        if self.viewaxis != 2 or vc is None:
+            artist.set_data((), ())
+            return
+        v, c = vc
+        u = np.array((1, 0, 0))
+        uxv = np.cross(u, v)
+        h1 = self.i
+        h2 = np.dot(v, c)
+        uv = np.dot(u, v)
+        c1 = (h1 - h2 * uv) / (1 - uv ** 2)
+        c2 = (h2 - h1 * uv) / (1 - uv ** 2)
+        w, h = self.slice_tomogram().shape
+        a = uxv
+        b = u * c1 + v * c2
+        x = (np.linspace(0, h, 2)[:,None] - b[1]) / a[1]
+        y = a * x + b
+        assert np.allclose(np.array((y[0,0], y[0,1], y[1,0], y[1,1])),
+                           np.array((self.i,    0.0, self.i,      h)))
+        artist.set_data(y[:,(1,2)].T)
+
+    @staticmethod
+    def fit_plane(points: dict):
+        points3d = []
+        for x, points2d in points.items():
+            points3d.extend((x, y, z) for y, z in points2d)
+        if len(points3d) < 3: return  # Not enough points to determine lamella tilt
+        if len(points) < 2: return  # Points must be made over at least two slices
+        xyz = np.array(points3d).T
+
+        # https://math.stackexchange.com/questions/99299/best-fitting-plane-given-a-set-of-points
+        centroid = np.mean(xyz, axis=1, keepdims=True)
+        U, S, Vh = np.linalg.svd(xyz - centroid)
+        normal = normalised(U[:,-1])
+        # Make normal point "up"
+        normal *= np.sign(np.dot(normal, np.array((0, 0, 1))))
+        return normal.reshape(3), centroid.reshape(3)
+
+    def execute(self):
+        plt.ion()
+        # plt.tight_layout()
+        plt.subplots_adjust(left=0, bottom=0, right=1, top=1, wspace=0, hspace=0)
+        plt.show(block=True)
+
 
 if __name__ == '__main__':
-    _, data_fn, where2look = sys.argv
-    routine = Stratify(data_fn, where2look)
+
+    # plt.imshow(plt.get_cmap('tab10')(np.arange(16) % 10).reshape(16, 1, 4))
+    # plt.show()
+    # exit()
+
+    try:
+        _, tomogram_directory, star_filename, *args = sys.argv
+        data = starfile.read(star_filename, always_dict=True)
+        # if not isinstance(data, dict):
+        #     data = {'': data}
+    except ValueError:
+        try:
+            _, tomogram_directory, *args = sys.argv
+            data = {}
+        except ValueError:
+            print(__doc__)
+            exit()
+
+    routine = Stratify(tomogram_directory, data)
     routine.execute()
