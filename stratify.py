@@ -23,6 +23,9 @@ if pd.__version__ == '2.1.0':
 LMB = mpl.backend_bases.MouseButton(1)
 RMB = mpl.backend_bases.MouseButton(3)
 
+# ZYX
+YX, ZX, ZY = range(3)
+
 def normalised(v: np.ndarray) -> np.ndarray:
     return v / mag(v)
 
@@ -52,53 +55,88 @@ class Stratify:
         self.draw_particles()
         self.draw_model()
         self.draw_ellipse()
+        self.draw_cell_axis_point()
         self.draw_ellipse_control_points()
 
+    # Methods for notifying the user.
+
+    @staticmethod
+    def warn(msg):
+        '''Warn the user.'''
+        print(msg)
+
+    @staticmethod
+    def inform(msg):
+        '''Inform the user.'''
+        print(msg)
+
+    def get_ellipse_control_points(self, i=None):
+        # Abort if we aren't in XY view
+        i = self.i if i is None else i
+        if self.viewaxis != YX: return []
+        if  self.tn in self.ellipse_control_points \
+        and i       in self.ellipse_control_points[self.tn]:
+            return self.ellipse_control_points[self.tn][i]
+        return []
+
     def draw_ellipse_control_points(self):
-        xy = self.ellipse_control_points[self.tn][self.i] \
-        if self.tn in self.ellipse_control_points \
-        and self.i in self.ellipse_control_points[self.tn] else []
+        xy = self.get_ellipse_control_points()
         line = self.ellipse_control_points_line
         line.set_data([x for x, y in xy], [y for x, y in xy])
 
-    def draw_ellipse(self):
-        if self.tn not in self.ellipse_control_points \
-        or self.i  not in self.ellipse_control_points[self.tn] \
-        or len(self.ellipse_control_points[self.tn][self.i]) < 4:
-            self.ellipse_line.set_data([], [])
+    def get_ellipse_center(self, A, B, C, D, E, F) -> tuple[float, float]:
+        ''' Solve for ellipse center.
+        '''
+        discriminant = B ** 2 - 4 * A * C
+        return (2 * C * D - B * E) / discriminant, \
+               (2 * A * E - B * D) / discriminant
+
+    def fit_ellipse(self, i=None):
+
+        i = self.i if i is None else i
+        ctrl_pts = self.get_ellipse_control_points(i)
+        # Abort if there aren't enough control points
+        if len(ctrl_pts) < 4:
             return
-        ctrl_pts = self.ellipse_control_points[self.tn][self.i]
-        # Fit ellipse
+
+        # Fit ellipse to control points
         X = np.array([x for x, y in ctrl_pts]).reshape(-1, 1)
         Y = np.array([y for x, y in ctrl_pts]).reshape(-1, 1)
         A = np.hstack([X**2, X * Y, Y**2, X, Y])
         b = np.ones_like(X)
-        soln = np.linalg.lstsq(A, b, rcond=None)[0].squeeze()
         # Ellipse equation: A X^2 + B XY + C Y^2 + D X + E Y = F
-        A, B, C, D, E = soln
+        A, B, C, D, E = np.linalg.lstsq(A, b, rcond=None)[0].squeeze()
         F = -1
-        B2m4AC = B ** 2 - 4 * A * C
-        xo, yo = ((2 * C * D - B * E) / B2m4AC,
-                  (2 * A * E - B * D) / B2m4AC)
-        print(f'The ellipse is centered at {xo, yo}')
+        return A, B, C, D, E, F
+
+    def draw_ellipse(self):
+
+        if (solution := self.fit_ellipse()) is None:
+            self.ellipse_line  .set_data([], [])
+            self.ellipse_center.set_data([], [])
+            return
+        A, B, C, D, E, F = solution
+
+        xo, yo = self.get_ellipse_center(A, B, C, D, E, F)
+        self.ellipse_center.set_data([xo], [yo])
+
         w, h, d = self.tomogram.shape
-        if not (0 <= xo < h) or not (0 <= yo < d):
-            print('Ellipse center lies out of image.')
-        L = 2 * (A * E ** 2 + C * D ** 2 - B * D * E + B2m4AC * F)
-        R =  np.sqrt((A - C) ** 2 + B ** 2)
-        a = -np.sqrt(L * (A + C + R)) / B2m4AC
-        b = -np.sqrt(L * (A + C - R)) / B2m4AC
-        if a < b: a, b = b, a
-        c = np.sqrt(a ** 2 - b ** 2)
-        e = c / a
-        print(f'Eccentricity: {e}')
-        xx, yy = np.meshgrid(np.linspace(0, d, 100),
-                             np.linspace(0, h, 100))
-        coeffs = np.array([xx ** 2, xx * yy, yy ** 2, xx, yy])
-        zz = np.tensordot(soln, coeffs, axes=(0, 0))
+        if not (0 <= xo < h) \
+        or not (0 <= yo < d):
+            self.warn('Ellipse center lies out of frame.')
+
+        # xx, yy = np.meshgrid(np.linspace(0, d, 100),
+        #                      np.linspace(0, h, 100))
+        # coeffs = np.array([xx ** 2, xx * yy, yy ** 2, xx, yy])
+        # zz = np.tensordot((A, B, C, D, E), coeffs, axes=(0, 0))
+
+        # Parameterise ellipse line
+        a, b, e = self.eccentricity(A, B, C, D, E, F)
+        # self.inform(f'Eccentricity: {e}')
+
         t = np.linspace(0, 2 * np.pi, 100)
         theta = -np.arctan(B / (C - A - np.sqrt((A - C) ** 2 + B ** 2)))
-        print(f'theta = {np.degrees(theta)}°')
+        # self.inform(f'\N{Greek small letter theta} = {np.degrees(theta)}°')
         def f(x, y):
             return (x - xo) * np.cos(theta) + (y - yo) * np.sin(theta)
         def g(x, y):
@@ -112,6 +150,86 @@ class Stratify:
         x = a * np.cos(t)
         y = b * np.sin(t)
         self.ellipse_line.set_data(fi(x, y), gi(x, y))
+
+    def eccentricity(self, A, B, C, D, E, F):
+        discriminant = B ** 2 - 4 * A * C
+        L = 2 * (A * E ** 2 + C * D ** 2 - B * D * E + discriminant * F)
+        R =  np.sqrt((A - C) ** 2 + B ** 2)
+        a = -np.sqrt(L * (A + C + R)) / discriminant
+        b = -np.sqrt(L * (A + C - R)) / discriminant
+        if a < b: a, b = b, a
+        c = np.sqrt(a ** 2 - b ** 2)
+        e = c / a
+        return a, b, e
+
+    def summarise_ellipse(self):
+        self.inform('Ellipse summary:')
+        ellipse_origins = []
+        for i, points in self.ellipse_control_points[self.tn].items():
+            if (solution := self.fit_ellipse(i)) is None: continue
+            A, B, C, D, E, F = solution
+            x, y = self.get_ellipse_center(A, B, C, D, E, F)
+            ellipse_origins.append(np.array((x, y, i)))
+            self.inform(f'The ellipse at z = {float(i)} is centered at {x, y}')
+
+    def draw_cell_axis_point(self):
+        if self.tn not in self.ellipse_control_points \
+        or len(self.ellipse_control_points[self.tn]) < 2:
+            self.cell_axis_point.set_data([], [])
+            return
+
+        ellipse_origins = []
+        for i, points in self.ellipse_control_points[self.tn].items():
+            if (solution := self.fit_ellipse(i)) is None: continue
+            A, B, C, D, E, F = solution
+            x, y = self.get_ellipse_center(A, B, C, D, E, F)
+            ellipse_origins.append(np.array((x, y, i)))
+
+        v, c = self.fit_line(np.array(ellipse_origins))
+
+        # For testing
+        # points = np.array([[280.65427501, 323.65476572, 249.,        ], \
+        #                    [267.50716414, 335.95105251, 236.,        ], \
+        #                    [276.21227568, 343.07100887, 230.,        ], \
+        #                    [257.12348732, 325.71815523, 186.,        ],])
+        # v, c = self.fit_line(points)
+
+        # Where do the cell axis and the viewing plane meet?
+
+        # Viewing plane
+        vp = np.array((0, 0,      1))  # Normal vector
+        cp = np.array((0, 0, self.i))  # View origin as arbitrary point
+
+        meet = self.line_plane_intersection((v, c), (vp, cp))
+        if meet is None:
+            self.warn(f'The cell axis {v} is orthogonal to the viewing plane!')
+            self.cell_axis_point.set_data([], [])
+        else:
+            x, y, z = meet
+            assert np.isclose(z, self.i)
+            self.cell_axis_point.set_data([x], [y])
+
+    def line_plane_intersection(self, L, P):
+        ''' Determine where a plane and a line meet.
+        
+            The line  L is defined by a point and a direction vector.
+            The plane P is defined by a point and a normal vector.
+
+            v     The direction vector of the line.
+            c     A point on the line.
+            vp    The normal vector of the plane.
+            cp    A point on the plane.
+            
+            Return the meeting point,
+            or `None` if the line is parallel to the plane.
+        '''
+        # https://stackoverflow.com/questions/5666222/3d-line-plane-intersection
+        v,  c  = L
+        vp, cp = P
+        if vp.dot(v) == 0:
+            return
+        t = (vp.dot(cp) - vp.dot(c)) / vp.dot(v)
+        return c + v * t
 
     def fix_missing_rlnMicrographName(self):
         def infer_micrographname(imagename):
@@ -175,16 +293,18 @@ class Stratify:
         i = self.tomograms.index(fn)
         if self.data:
             n = self.current_particle_selection().value_counts().get(True, 0)
-            print(f'Loaded tomogram {i+1}/{len(self.tomograms)} ({self.tn}) ' \
-                f'with {n} particles.')
+            self.inform(f'Loaded tomogram {i+1}/{len(self.tomograms)} ({self.tn}) ' \
+                        f'with {n} particles.')
         else:
-            print(f'Loaded tomogram {i+1}/{len(self.tomograms)} ({self.tn}).')
+            self.inform(f'Loaded tomogram {i+1}/{len(self.tomograms)} ({self.tn}).')
 
-    def load_new_tomogram(self, fn: str):
-        self.load_tomogram(fn)
+    def draw_stuff(self):
         self.draw_slice()
         self.draw_particles()
         self.draw_model()
+        self.draw_ellipse()
+        self.draw_cell_axis_point()
+        self.draw_ellipse_control_points()
 
     def init_artists(self, viewaxis: int = 2, istep: int = 1):
         self.viewaxis = viewaxis
@@ -201,7 +321,7 @@ class Stratify:
                                  cmap='gray', vmin=vmin, vmax=vmax)
         self.overlay = ax.imshow(np.zeros((w, h)),
                                  cmap=self.continuous_cmap, alpha=0.0, vmin=0.0, vmax=1.0)
-        xlabel, ylabel = ('XY', 'XZ', 'YZ')[self.viewaxis]
+        xlabel, ylabel = ('XZ', 'XY', 'YZ')[self.viewaxis]
         ax.set_xticks(())
         ax.set_yticks(())
         ax.set_xlabel(xlabel)
@@ -213,15 +333,21 @@ class Stratify:
         self.scatter = ax.scatter([], [], marker='o', s=100, color='white', linewidths=1)
         # Ellipse mode
         self.ellipse_line,                = ax.plot([], [], 'r-')
+        self.ellipse_center,              = ax.plot([], [], 'r+')
         self.ellipse_control_points_line, = ax.plot([], [], marker='o', linestyle='', color='blue')
+        self.cell_axis_point,             = ax.plot([], [], marker='+', color='lime')
+        return ax
 
-    def slice_tomogram(self):
+    def slice_tomogram(self) -> np.ndarray:
+        ''' Return the current slice of the current tomogram.
+        '''
+        w, h, d = self.tomogram.shape
         match self.viewaxis:
-            case 0: return self.tomogram[self.i,:,:]
-            case 1: return self.tomogram[:,self.i,:]
-            case 2: return self.tomogram[:,:,self.i]
+            case 0: return self.tomogram[self.i,:,:]  # YX
+            case 1: return self.tomogram[:,self.i,:]  # ZX
+            case 2: return self.tomogram[:,:,self.i]  # ZY
 
-    def init_models(self):
+    def init_models(self, ellipse_mode=False):
         tns = [self.fn2tn(fn) for fn in self.tomograms]
         self.pertomopointlists = {tn: [{}, {}] for tn in tns}
         self.pertomomodels = {tn: [None, None] for tn in tns}
@@ -235,8 +361,8 @@ class Stratify:
                 if tn in self.pertomomodels:
                     self.pertomomodels[tn][face] = n, c
 
-        # Ellipse mode
-        self.ELLIPSE_MODE = False
+        # Initialise ellipse mode
+        self.ELLIPSE_MODE = ellipse_mode
         self.ellipse_control_points = {}
 
     def default_model(self):
@@ -258,12 +384,15 @@ class Stratify:
         return xyz
 
     def draw_points(self, points, artist):
-        if self.viewaxis == 2 \
-        and self.i in points and points[self.i]:
-            xy = np.array(points[self.i]).T
-            artist.set_data(xy[0], xy[1])
-        else:
+        # Only draw points in ZY view
+        if self.viewaxis != ZY \
+        or self.i not in points \
+        or not points[self.i]:
             artist.set_data((), ())
+            return
+
+        xy = np.array(points[self.i]).T
+        artist.set_data(xy[0], xy[1])
 
     def draw_particles(self, *, LATTICE=False, COLOR_RANDOMLY=False):
 
@@ -340,10 +469,11 @@ class Stratify:
         self.pertomomodels[self.tn] = value
 
     def onclick(self, event):
+        self.defuse_quit()
 
         p = event.xdata, event.ydata  # Canvas coordinates
 
-        if self.ELLIPSE_MODE:
+        if self.ELLIPSE_MODE and self.viewaxis == YX:
             if event.button == LMB:
                 if self.tn not in self.ellipse_control_points:
                     self.ellipse_control_points[self.tn] = {}
@@ -352,27 +482,27 @@ class Stratify:
                 ctrl_pts = self.ellipse_control_points[self.tn][self.i]
                 ctrl_pts.append(p)
                 self.draw_ellipse()
+                self.draw_cell_axis_point()
                 self.draw_ellipse_control_points()
 
         else:
+            # TODO Remove ZY requirement for viewaxis
             pl0, pl1 = self.pertomopointlists[self.tn]
-            if event.button == LMB:
+            if event.button == LMB and self.viewaxis == ZY:
                 self.add_point(p, pl0)
                 self.draw_points(pl0, self.markers[0])
-            if event.button == RMB:
+            if event.button == RMB and self.viewaxis == ZY:
                 self.add_point(p, pl1)
                 self.draw_points(pl1, self.markers[1])
-            self.defuse_quit()
-
 
     def onscroll(self, event):
+        self.defuse_quit()
         # NOTE Scroll wheel inverted
         match event.button:
             case 'up':
                 self.decrement_slice()
             case 'down':
                 self.increment_slice()
-        self.defuse_quit()
 
     def add_point(self, point, pointlist):
         if self.i in pointlist:
@@ -384,9 +514,11 @@ class Stratify:
         if not 0 <= newi < self.tomogram.shape[self.viewaxis]: return
         self.i = newi
         self.draw_slice()
-        # print(f'Slice {self.i}/{d}')
+        w, h, d = self.tomogram.shape
+        # self.inform(f'Slice {self.i}/{(w, h, d)[self.viewaxis]}')
         self.draw_model()
         self.draw_ellipse()
+        self.draw_cell_axis_point()
         self.draw_ellipse_control_points()
 
     def draw_slice(self):
@@ -403,8 +535,12 @@ class Stratify:
         self.draw_slice()
         self.draw_model()
         self.draw_particles()
+        self.draw_ellipse()
+        self.draw_cell_axis_point()
+        self.draw_ellipse_control_points()
 
-    def reshape_window(self):
+    def reshape_window(self, delta_inches: float = 0):
+        self.figwidth += delta_inches
         img = self.slice_tomogram()
         w, h = img.shape
         self.fig.set_size_inches(self.figwidth, self.figwidth * w/h)
@@ -524,17 +660,17 @@ class Stratify:
         self.draw_particles()
 
     def onkeydown(self, event):
+        if event.key != 'q':
+            self.defuse_quit()
         # NOTE Don't clobber default keypress callbacks!
         # https://matplotlib.org/stable/users/explain/interactive.html#navigation-keyboard-shortcuts
         match event.key:
             case 'R':  # i.e. shift+r
                 self.reshape_window()
             case '=' | '+':
-                self.figwidth += 1
-                self.reshape_window()
+                self.reshape_window(+1)
             case '-' | '_':
-                self.figwidth -= 1
-                self.reshape_window()
+                self.reshape_window(-1)
             case 'q':
                 self.maybe_quit()
             case 'up' | 'pageup':
@@ -579,8 +715,10 @@ class Stratify:
                 if self.ELLIPSE_MODE:
                     self.change_viewaxis(0)
                 self.draw_ellipse()
-        if event.key != 'q':
-            self.defuse_quit()
+                self.draw_cell_axis_point()
+                self.draw_ellipse_control_points()
+            case 'E':  # Print ellipse information for this tomogram
+                self.summarise_ellipse()
 
     def save(self):
         self.write_depth_to_data()
@@ -635,7 +773,8 @@ class Stratify:
         fns = self.tomograms
         i = fns.index(self.tn2fn(self.tn))
         self.tn = fns[(i + increment) % len(fns)]
-        self.load_new_tomogram(self.tn)
+        self.load_tomogram(self.tn)
+        self.draw_stuff()
 
     def write_depth_to_data(self):
         particles = self.particles
@@ -713,6 +852,25 @@ class Stratify:
         artist.set_data(y[:,(1,2)].T)
 
     @staticmethod
+    def fit_line(points: np.ndarray):
+
+        match points.shape:
+            case n, 3:
+                if n < 2:
+                    raise Exception('Too few points!')
+            case _:
+                raise Exception(f'points has wrong shape: {points.shape}')
+
+        m = points.mean(axis=0)
+        # Do SVD on the mean-centered data (essentially least-squares fitting).
+        U, S, V = np.linalg.svd(M := points - m)
+        # V[0] is the first principal component
+        # i.e. the direction vector of the line of best fit.
+        # Generate two points along this line.
+        line_points = V[0] * np.mgrid[-1000:+1000:2j][:,np.newaxis] + m
+        return normalised(V[0]), m
+
+    @staticmethod
     def fit_plane(points: dict):
         points3d = []
         for x, points2d in points.items():
@@ -725,8 +883,8 @@ class Stratify:
         centroid = np.mean(xyz, axis=1, keepdims=True)
         U, S, Vh = np.linalg.svd(xyz - centroid)
         normal = normalised(U[:,-1])
-        # Make normal point "up"
-        normal *= np.sign(np.dot(normal, np.array((0, 0, 1))))
+        up = np.array((0, 0, 1))
+        normal *= np.sign(np.dot(normal, up))  # Make normal point "up"
         return normal.reshape(3), centroid.reshape(3)
 
     def execute(self):
