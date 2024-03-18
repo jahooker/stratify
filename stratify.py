@@ -115,15 +115,16 @@ class Stratify:
             self.ellipse_line  .set_data([], [])
             self.ellipse_center.set_data([], [])
             return
+
         A, B, C, D, E, F = solution
 
+        # Draw the center of the ellipse
         xo, yo = self.get_ellipse_center(A, B, C, D, E, F)
-        self.ellipse_center.set_data([xo], [yo])
-
         w, h, d = self.tomogram.shape
-        if not (0 <= xo < h) \
-        or not (0 <= yo < d):
+        if not 0 <= xo < d \
+        or not 0 <= yo < h:
             self.warn('Ellipse center lies out of frame.')
+        self.ellipse_center.set_data([xo], [yo])
 
         # xx, yy = np.meshgrid(np.linspace(0, d, 100),
         #                      np.linspace(0, h, 100))
@@ -133,8 +134,10 @@ class Stratify:
         # Parameterise ellipse line
         a, b, e = self.eccentricity(A, B, C, D, E, F)
         # self.inform(f'Eccentricity: {e}')
-
         t = np.linspace(0, 2 * np.pi, 100)
+        x = a * np.cos(t)
+        y = b * np.sin(t)
+
         theta = -np.arctan(B / (C - A - np.sqrt((A - C) ** 2 + B ** 2)))
         # self.inform(f'\N{Greek small letter theta} = {np.degrees(theta)}°')
         def f(x, y):
@@ -147,13 +150,12 @@ class Stratify:
             return x * np.sin(theta) + y * np.cos(theta) + yo
         # for all x, y: fi(f(x, y), g(x, y)) = x
         #               gi(f(x, y), g(x, y)) = y
-        x = a * np.cos(t)
-        y = b * np.sin(t)
         self.ellipse_line.set_data(fi(x, y), gi(x, y))
 
     def eccentricity(self, A, B, C, D, E, F):
         discriminant = B ** 2 - 4 * A * C
         L = 2 * (A * E ** 2 + C * D ** 2 - B * D * E + discriminant * F)
+        # TODO Ensure that these sqrt calls do not generate RuntimeWarnings.
         R =  np.sqrt((A - C) ** 2 + B ** 2)
         a = -np.sqrt(L * (A + C + R)) / discriminant
         b = -np.sqrt(L * (A + C - R)) / discriminant
@@ -173,8 +175,10 @@ class Stratify:
             self.inform(f'The ellipse at z = {float(i)} is centered at {x, y}')
 
     def draw_cell_axis_point(self):
-        if self.tn not in self.ellipse_control_points \
-        or len(self.ellipse_control_points[self.tn]) < 2:
+
+        tn = self.tn
+        if tn not in self.ellipse_control_points \
+        or len(self.ellipse_control_points[tn]) < 2:
             self.cell_axis_point.set_data([], [])
             return
 
@@ -185,14 +189,19 @@ class Stratify:
             x, y = self.get_ellipse_center(A, B, C, D, E, F)
             ellipse_origins.append(np.array((x, y, i)))
 
-        v, c = self.fit_line(np.array(ellipse_origins))
-
         # For testing
         # points = np.array([[280.65427501, 323.65476572, 249.,        ], \
         #                    [267.50716414, 335.95105251, 236.,        ], \
         #                    [276.21227568, 343.07100887, 230.,        ], \
         #                    [257.12348732, 325.71815523, 186.,        ],])
         # v, c = self.fit_line(points)
+
+        try:
+            v, c = self.fit_line(np.array(ellipse_origins))
+        except Exception as err:
+            # self.warn(err)
+            self.cell_axis_point.set_data([], [])
+            return
 
         # Where do the cell axis and the viewing plane meet?
 
