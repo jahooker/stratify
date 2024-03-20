@@ -104,7 +104,6 @@ class Stratify:
         ctrl_pts = self.get_ellipse_control_points(i)
         # Abort if there aren't enough control points
         if len(ctrl_pts) < 4:
-            print(f'fit_ellipse found too few control points: {ctrl_pts}')
             return
 
         # Fit ellipse to control points
@@ -604,6 +603,17 @@ class Stratify:
         self.draw_cell_axis_point()
         self.draw_ellipse_control_points()
 
+    def rotate_tomogram(self, axes=(0, 1)):
+        # self.tomogram = self.tomogram.transpose(axes)
+        self.tomogram = np.rot90(self.tomogram, axes=axes)
+        self.reshape_window()
+        self.draw_slice()
+        self.draw_model()
+        self.draw_particles()
+        self.draw_ellipse()
+        self.draw_cell_axis_point()
+        self.draw_ellipse_control_points()
+
     def reshape_window(self, delta_inches: float = 0):
         self.figwidth += delta_inches
         img = self.slice_tomogram()
@@ -772,6 +782,8 @@ class Stratify:
                 self.switch_tomogram(-1)
             case '2':
                 self.switch_tomogram(+1)
+            case '!':
+                self.rotate_tomogram()
             case 'h':
                 self.write_depth_to_data()
                 self.display_depth_histogram()
