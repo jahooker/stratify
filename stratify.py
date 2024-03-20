@@ -332,7 +332,7 @@ class Stratify:
         return f'{self.tomograms_directory}/{tn}.{suffix}'
 
     def load_tomogram(self, fn: str):
-        self.tn = self.fn2tn(fn)  # BUG We are implicitly turning all suffixes into .mrc!
+        self.tn = fn
         self.tomogram = mrcfile.read(fn)
         w, h, d = self.tomogram.shape
         with mrcfile.open(fn) as mrc:
@@ -413,7 +413,7 @@ class Stratify:
             case 2: return self.tomogram[:,:,self.i]  # ZY
 
     def init_models(self, ellipse_mode=False):
-        tns = [self.fn2tn(fn) for fn in self.tomograms]
+        tns = self.tomograms
         self.pertomopointlists = {tn: [{}, {}] for tn in tns}
         self.pertomomodels = {tn: [None, None] for tn in tns}
         self.pertomo_model_is_flat = {tn: False for tn in tns}
@@ -851,7 +851,7 @@ class Stratify:
 
     def switch_tomogram(self, increment: int):
         fns = self.tomograms
-        i = fns.index(self.tn2fn(self.tn))
+        i = fns.index(self.tn)
         self.tn = fns[(i + increment) % len(fns)]
         self.load_tomogram(self.tn)
         self.draw_stuff()
@@ -865,7 +865,7 @@ class Stratify:
         if 'Depth' not in self.data['particles']:
             self.data['particles']['Depth'] = np.inf
         nanometers = self.tomogram_angpix / 10
-        for tn in map(self.fn2tn, self.tomograms):
+        for tn in self.tomograms:
             these = self.data['particles'][self.TomoNameKey] == tn
             self.data['particles'].loc[these, 'Depth'] \
                 = self.surface_proximity(xyz[these], tn) * nanometers
