@@ -15,10 +15,13 @@ import numpy as np
 import mrcfile
 import starfile
 import pandas as pd
+import itertools
 
 if pd.__version__ == '2.1.0':
     raise Exception(f'This version of pandas ({pd.__version__})'
                     ' is known to cause issues for starfile!')
+
+np.seterr(invalid='raise')
 
 LMB = mpl.backend_bases.MouseButton(1)
 RMB = mpl.backend_bases.MouseButton(3)
@@ -34,6 +37,8 @@ def mag(v):
 
 class Stratify:
 
+    recognised_tomogram_suffixes = ['mrc', 'rec']
+
     continuous_cmap = plt.get_cmap('viridis')  # To indicate e.g. FIB damage
     discrete_cmap   = plt.get_cmap('tab20')    # To indicate e.g. class number
 
@@ -47,7 +52,9 @@ class Stratify:
             self.fix_missing_rlnMicrographName()
 
         plt.rcParams['toolbar'] = 'None'
-        self.tomograms = sorted(glob.glob(f'{self.tomograms_directory}/*.mrc'))
+        self.tomograms = sorted(itertools.chain.from_iterable(
+            glob.glob(f'{self.tomograms_directory}/*.{suffix}')
+            for suffix in self.recognised_tomogram_suffixes))
         self.load_tomogram(self.tomograms[0])
         self.init_models()
         self.init_artists()
@@ -97,6 +104,7 @@ class Stratify:
         ctrl_pts = self.get_ellipse_control_points(i)
         # Abort if there aren't enough control points
         if len(ctrl_pts) < 4:
+            print(f'fit_ellipse found too few control points: {ctrl_pts}')
             return
 
         # Fit ellipse to control points
@@ -132,11 +140,17 @@ class Stratify:
         # zz = np.tensordot((A, B, C, D, E), coeffs, axes=(0, 0))
 
         # Parameterise ellipse line
-        a, b, e = self.eccentricity(A, B, C, D, E, F)
-        # self.inform(f'Eccentricity: {e}')
-        t = np.linspace(0, 2 * np.pi, 100)
-        x = a * np.cos(t)
-        y = b * np.sin(t)
+
+        match self.eccentricity(A, B, C, D, E, F):
+            case None:
+                self.ellipse_line  .set_data([], [])
+                self.ellipse_center.set_data([], [])
+                return
+            case a, b, e:
+                # self.inform(f'Eccentricity: {e}')
+                t = np.linspace(0, 2 * np.pi, 100)
+                x = a * np.cos(t)
+                y = b * np.sin(t)
 
         theta = -np.arctan(B / (C - A - np.sqrt((A - C) ** 2 + B ** 2)))
         # self.inform(f'\N{Greek small letter theta} = {np.degrees(theta)}°')
@@ -156,9 +170,13 @@ class Stratify:
         discriminant = B ** 2 - 4 * A * C
         L = 2 * (A * E ** 2 + C * D ** 2 - B * D * E + discriminant * F)
         # TODO Ensure that these sqrt calls do not generate RuntimeWarnings.
-        R =  np.sqrt((A - C) ** 2 + B ** 2)
-        a = -np.sqrt(L * (A + C + R)) / discriminant
-        b = -np.sqrt(L * (A + C - R)) / discriminant
+        try:
+            R =  np.sqrt((A - C) ** 2 + B ** 2)
+            a = -np.sqrt(L * (A + C + R)) / discriminant
+            b = -np.sqrt(L * (A + C - R)) / discriminant
+        except FloatingPointError as err:
+            # print(err)
+            return
         if a < b: a, b = b, a
         c = np.sqrt(a ** 2 - b ** 2)
         e = c / a
@@ -166,6 +184,13 @@ class Stratify:
 
     def summarise_ellipse(self):
         self.inform('Ellipse summary:')
+
+        tn = self.tn
+        if tn not in self.ellipse_control_points \
+        or len(self.ellipse_control_points[tn]) < 2:
+            self.inform('Not enough control points.')
+            return
+
         ellipse_origins = []
         for i, points in self.ellipse_control_points[self.tn].items():
             if (solution := self.fit_ellipse(i)) is None: continue
@@ -174,12 +199,17 @@ class Stratify:
             ellipse_origins.append(np.array((x, y, i)))
             self.inform(f'The ellipse at z = {float(i)} is centered at {x, y}')
 
-    def draw_cell_axis_point(self):
+        cell_axis = self.compute_cell_axis()
+        if cell_axis is not None:
+            v, c = cell_axis
+            print(f'Cell axis has direction {v}')
+            return v
+
+    def compute_cell_axis(self):
 
         tn = self.tn
         if tn not in self.ellipse_control_points \
         or len(self.ellipse_control_points[tn]) < 2:
-            self.cell_axis_point.set_data([], [])
             return
 
         ellipse_origins = []
@@ -198,10 +228,19 @@ class Stratify:
 
         try:
             v, c = self.fit_line(np.array(ellipse_origins))
+            return v, c
         except Exception as err:
-            # self.warn(err)
+            self.warn(err)
+            return
+
+    def draw_cell_axis_point(self):
+
+        cell_axis = self.compute_cell_axis()
+        if cell_axis is None:
             self.cell_axis_point.set_data([], [])
             return
+
+        v, c = cell_axis
 
         # Where do the cell axis and the viewing plane meet?
 
@@ -217,6 +256,9 @@ class Stratify:
             x, y, z = meet
             assert np.isclose(z, self.i)
             self.cell_axis_point.set_data([x], [y])
+            self.text.set_position((x, y))
+            self.text.set_text(f'{x:.1f}, {y:.1f}')
+            self.text.set_horizontalalignment('left')
 
     def line_plane_intersection(self, L, P):
         ''' Determine where a plane and a line meet.
@@ -283,14 +325,14 @@ class Stratify:
         if self.data:
             return self.data['particles'][self.TomoNameKey] == self.tn
 
-    def fn2tn(self, fn):
-        return fn.split('/')[-1].removesuffix('.mrc')
+    def fn2tn(self, fn, suffix='mrc'):
+        return fn.split('/')[-1].removesuffix(f'.{suffix}')
 
-    def tn2fn(self, tn):
-        return f'{self.tomograms_directory}/{tn}.mrc'
+    def tn2fn(self, tn, suffix='mrc'):
+        return f'{self.tomograms_directory}/{tn}.{suffix}'
 
     def load_tomogram(self, fn: str):
-        self.tn = self.fn2tn(fn)
+        self.tn = self.fn2tn(fn)  # BUG We are implicitly turning all suffixes into .mrc!
         self.tomogram = mrcfile.read(fn)
         w, h, d = self.tomogram.shape
         with mrcfile.open(fn) as mrc:
@@ -340,12 +382,26 @@ class Stratify:
         self.markers = (*ax.plot([], [], marker='^', markersize=8, linestyle='', color=hi),
                         *ax.plot([], [], marker='v', markersize=8, linestyle='', color=hi))
         self.scatter = ax.scatter([], [], marker='o', s=100, color='white', linewidths=1)
+
+        # Text
+        x, y = self.canvas_size(self.viewaxis, self.tomogram.shape)
+        assert self.slice_tomogram().shape == (y, x)
+        self.text = ax.text(x, y, '', color='lime', horizontalalignment='right')
+
         # Ellipse mode
         self.ellipse_line,                = ax.plot([], [], 'r-')
         self.ellipse_center,              = ax.plot([], [], 'r+')
         self.ellipse_control_points_line, = ax.plot([], [], marker='o', linestyle='', color='blue')
         self.cell_axis_point,             = ax.plot([], [], marker='+', color='lime')
         return ax
+
+    def canvas_size(self, viewaxis: int, shape):
+        assert viewaxis in range(3)
+        j, k = (viewaxis + 1) % 3, \
+               (viewaxis - 1) % 3
+        if j < k: j, k = k, j
+        x, y = shape[j], shape[k]
+        return x, y
 
     def slice_tomogram(self) -> np.ndarray:
         ''' Return the current slice of the current tomogram.
@@ -592,21 +648,23 @@ class Stratify:
         n, _ = plane
         return np.arccos(np.abs(np.dot(n, np.array((0, 0, 1)))))
 
-    def print_model(self):
+    def summarise_lamella(self):
         a, b = map(lambda x: None if x is None else self.tilt(x), self.current_model)
         if a is None and b is None: return
         if self.pertomo_model_is_flat[self.tn] and a is not None and b is not None:
             assert a == b, "Top and bottom planes should be parallel, but aren't!"
-            print(f'Lamella is tilted by {np.degrees(a):.1f}°')
+            (v0, c0), (v1, c1) = self.current_model
+            print(f'Lamella normal vector: {v0}')
+            print(f'Lamella is at angle of {np.degrees(a):.1f}°')
+            thickness = self.lamella_thickness()
+            print(f'Lamella thickness: {int(thickness)} px'
+                  f' = {int(thickness * self.tomogram_angpix / 10)} nm')
+            return v0, thickness
         else:
             if a is not None:
                 print(f'Top surface of lamella is tilted by {np.degrees(a):.1f}°')
             if b is not None:
                 print(f'Bottom surface of lamella is tilted by {np.degrees(b):.1f}°')
-        if a is not None and b is not None:
-            thickness = self.lamella_thickness()
-            print(f'Lamella thickness: {int(thickness)} px'
-                  f' = {int(thickness * self.tomogram_angpix / 10)} nm')
 
     def draw_model(self):
         self.draw_points(self.pertomopointlists[self.tn][0], self.markers[0])
@@ -701,14 +759,14 @@ class Stratify:
             case 'r':  # Reload model
                 self.update_model()
                 self.draw_model()
-                self.print_model()
+                self.summarise_lamella()
                 self.draw_particles()
             case 'X':  # Delete model
                 raise NotImplementedError()
             case 'f':  # Flatten/unflatten model
                 self.toggle_flat_model()
                 self.draw_model()
-                self.print_model()
+                self.summarise_lamella()
                 self.draw_particles()
             case '1':
                 self.switch_tomogram(-1)
@@ -723,11 +781,24 @@ class Stratify:
                 self.ELLIPSE_MODE = not self.ELLIPSE_MODE
                 if self.ELLIPSE_MODE:
                     self.change_viewaxis(0)
+                    self.change_slice(self.tomogram.shape[self.viewaxis] // 2 // self.istep * self.istep)
                 self.draw_ellipse()
                 self.draw_cell_axis_point()
                 self.draw_ellipse_control_points()
-            case 'E':  # Print ellipse information for this tomogram
-                self.summarise_ellipse()
+            case ' ':  # Print information for this tomogram
+                summary = self.summarise_lamella()
+                if summary is not None:
+                    lam_vec, thickness = summary
+                summary = self.summarise_ellipse()
+                if summary is not None:
+                    cell_vec = summary
+                try:
+                    inner = np.dot(lam_vec, cell_vec)  # Inner product
+                    a = np.arccos(np.abs(inner))
+                    print(f'Lamella and cell have dot-product {inner}, '
+                          f'meaning they are at an angle of {np.degrees(a)}°.')
+                except NameError as err:
+                    print(err)
 
     def save(self):
         self.write_depth_to_data()
@@ -861,22 +932,23 @@ class Stratify:
         artist.set_data(y[:,(1,2)].T)
 
     @staticmethod
-    def fit_line(points: np.ndarray):
-
+    def fit_line(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        ''' Determine the line that best fits a collection of points.
+            Return the line's direction vector and a point along the line.
+        '''
         match points.shape:
             case n, 3:
                 if n < 2:
-                    raise Exception('Too few points!')
+                    raise Exception(f'Too few points: {points.shape}!')
             case _:
                 raise Exception(f'points has wrong shape: {points.shape}')
 
+        # https://stackoverflow.com/questions/2298390/fitting-a-line-in-3d
         m = points.mean(axis=0)
         # Do SVD on the mean-centered data (essentially least-squares fitting).
         U, S, V = np.linalg.svd(M := points - m)
         # V[0] is the first principal component
         # i.e. the direction vector of the line of best fit.
-        # Generate two points along this line.
-        line_points = V[0] * np.mgrid[-1000:+1000:2j][:,np.newaxis] + m
         return normalised(V[0]), m
 
     @staticmethod
