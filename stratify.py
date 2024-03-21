@@ -367,9 +367,12 @@ class Stratify:
         img = self.slice_tomogram()
         assert self.canvas_size(self.viewaxis, self.tomogram.shape) \
             == tuple(reversed(img.shape))
-        self.figwidth = 6
+
+        self.figscale = 6
+        self.fig = plt.figure('Stratify', figsize=self.figsize())
+        self.fig.canvas.manager.window.move(200, 200)
+
         w, h = img.shape
-        self.fig = plt.figure('Stratify', figsize=(self.figwidth, self.figwidth * w / h))
         ax = self.fig.gca()
         vmin, vmax = self.clim(img)
         self.artist  = ax.imshow(img, interpolation='none',
@@ -402,13 +405,23 @@ class Stratify:
         self.cell_axis_point,             = ax.plot([], [], marker='+', color='lime')
         return ax
 
-    def canvas_size(self, viewaxis: int, shape):
+    def canvas_size(self, viewaxis: int, shape: tuple[int, int, int]) \
+    -> tuple[int, int]:
         assert viewaxis in range(3)
         j, k = (viewaxis + 1) % 3, \
                (viewaxis - 1) % 3
         if j < k: j, k = k, j
         x, y = shape[j], shape[k]
         return x, y
+
+    def figsize(self) -> tuple[float, float]:
+        w, h, d = self.tomogram.shape
+        match self.viewaxis:
+            case 0: figh, figw = h, d  # YX
+            case 1: figh, figw = w, d  # ZX
+            case 2: figh, figw = w, h  # ZY
+        return self.figscale * figw / 600, \
+               self.figscale * figh / 600
 
     def slice_tomogram(self) -> np.ndarray:
         ''' Return the current slice of the current tomogram.
@@ -569,12 +582,11 @@ class Stratify:
 
     def onscroll(self, event):
         self.defuse_quit()
-        # NOTE Scroll wheel inverted
         match event.button:
             case 'up':
-                self.decrement_slice()
-            case 'down':
                 self.increment_slice()
+            case 'down':
+                self.decrement_slice()
 
     def add_point(self, point, pointlist):
         if self.i in pointlist:
@@ -582,9 +594,13 @@ class Stratify:
         else:
             pointlist[self.i] = [point]
 
-    def change_slice(self, newi: int):
-        if not 0 <= newi < self.tomogram.shape[self.viewaxis]: return
-        self.i = newi
+    def change_slice(self, i: int):
+        n = self.tomogram.shape[self.viewaxis]
+        if i < 0:
+            i += n
+        if not 0 <= i < n:
+            return
+        self.i = i
         self.draw_slice()
         w, h, d = self.tomogram.shape
         # self.inform(f'Slice {self.i}/{(w, h, d)[self.viewaxis]}')
@@ -632,10 +648,8 @@ class Stratify:
         self.draw_ellipse_control_points()
 
     def reshape_window(self, delta_inches: float = 0):
-        self.figwidth += delta_inches
-        img = self.slice_tomogram()
-        w, h = img.shape
-        self.fig.set_size_inches(self.figwidth, self.figwidth * w/h)
+        self.figscale += delta_inches
+        self.fig.set_size_inches(self.figsize())
 
     def clim(self, img):
         # mu = self.tomogram.mean()
@@ -705,7 +719,7 @@ class Stratify:
         w, h = img.shape
         if self.current_model[0] is None \
         or self.current_model[1] is None \
-        or self.viewaxis != 2:
+        or self.viewaxis != ZY:
             self.overlay.set_data(np.zeros((h, w)))
             self.overlay.set_alpha(0)
             return
@@ -744,11 +758,14 @@ class Stratify:
         return mag(c2c0 - c2c1)
 
     def increment_slice(self):
+        n = self.tomogram.shape[self.viewaxis]
+        if self.i == n - 1: return
         self.change_slice(self.i + self.istep)
         self.draw_model()
         self.draw_particles()
     
     def decrement_slice(self):
+        if self.i == 0: return
         self.change_slice(self.i - self.istep)
         self.draw_model()
         self.draw_particles()
@@ -771,6 +788,10 @@ class Stratify:
                 self.increment_slice()
             case 'down' | 'pagedown':
                 self.decrement_slice()
+            case '0' | 'home':
+                self.change_slice(0)
+            case '$' | 'end':
+                self.change_slice(-1)
             case 'x':
                 self.change_viewaxis(self.viewaxis + 1)
             case 'u':
@@ -814,6 +835,9 @@ class Stratify:
                 self.draw_ellipse_control_points()
             case ' ':
                 self.summarise()
+            case other:
+                # XXX Maybe handle this?
+                pass
 
     def summarise(self):
         ''' Print information for models in this tomogram.

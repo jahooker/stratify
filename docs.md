@@ -21,7 +21,9 @@ A single `q` will prime the quit action, which you can cancel by performing any 
 
 # Keys
 
-- `PgUp`/`PgDn`/scroll to move through slices
+- `PgUp`/`PgDn`/`↑`/`↓`/scroll to move through slices
+- `0` to go to the first slice
+- `$` to go to the last slice
 - `1` to load the previous tomogram
 - `2` to load the next tomogram
 - `x` to view the active tomogram down a different axis
