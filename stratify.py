@@ -362,30 +362,35 @@ class Stratify:
         self.istep = istep
         self.i = self.tomogram.shape[self.viewaxis] // 2 // self.istep * self.istep  # Center to the nearest step
         img = self.slice_tomogram()
+        assert self.canvas_size(self.viewaxis, self.tomogram.shape) \
+            == tuple(reversed(img.shape))
         self.figwidth = 6
         w, h = img.shape
-        self.fig = plt.figure('Stratify', figsize=(self.figwidth, self.figwidth * w/h))
+        self.fig = plt.figure('Stratify', figsize=(self.figwidth, self.figwidth * w / h))
         ax = self.fig.gca()
         vmin, vmax = self.clim(img)
         self.artist  = ax.imshow(img, interpolation='none',
                                  cmap='gray', vmin=vmin, vmax=vmax)
         self.overlay = ax.imshow(np.zeros((w, h)),
-                                 cmap=self.continuous_cmap, alpha=0.0, vmin=0.0, vmax=1.0)
-        xlabel, ylabel = ('XZ', 'XY', 'YZ')[self.viewaxis]
+                                 cmap=self.continuous_cmap,
+                                 alpha=0.0, vmin=0.0, vmax=1.0)
         ax.set_xticks(())
         ax.set_yticks(())
+        xlabel, ylabel = ('XZ', 'XY', 'YZ')[self.viewaxis]
         ax.set_xlabel(xlabel)
         ax.set_ylabel(ylabel)
         hi = self.continuous_cmap(1.0)
-        self.plane_intersections = ax.plot([], [], [], [], linestyle='-', color=hi)
+    
+        # Lines
+        self.plane_intersections = ax.plot([], [],
+                                           [], [], linestyle='-', color=hi)
+        # Control points
         self.markers = (*ax.plot([], [], marker='^', markersize=8, linestyle='', color=hi),
                         *ax.plot([], [], marker='v', markersize=8, linestyle='', color=hi))
+        # Particles
         self.scatter = ax.scatter([], [], marker='o', s=100, color='white', linewidths=1)
-
         # Text
-        x, y = self.canvas_size(self.viewaxis, self.tomogram.shape)
-        assert self.slice_tomogram().shape == (y, x)
-        self.text = ax.text(x, y, '', color='lime', horizontalalignment='right')
+        self.text = ax.text(w, h, '', color='lime', horizontalalignment='right')
 
         # Ellipse mode
         self.ellipse_line,                = ax.plot([], [], 'r-')
