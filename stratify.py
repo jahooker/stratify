@@ -374,7 +374,7 @@ class Stratify:
 
         w, h = img.shape
         ax = self.fig.gca()
-        vmin, vmax = self.clim(img)
+        vmin, vmax = self.clim()
         self.artist  = ax.imshow(img, interpolation='none',
                                  cmap='gray', vmin=vmin, vmax=vmax)
         self.overlay = ax.imshow(np.zeros((w, h)),
@@ -612,7 +612,6 @@ class Stratify:
     def draw_slice(self):
         img = self.slice_tomogram()
         self.artist.set_data(img)
-        self.artist.set_clim(self.clim(img))
         w, h = img.shape
         self.artist.set_extent((0 - 0.5, h - 0.5, w - 0.5, 0 - 0.5))
 
@@ -651,11 +650,11 @@ class Stratify:
         self.figscale += delta_inches
         self.fig.set_size_inches(self.figsize())
 
-    def clim(self, img):
-        # mu = self.tomogram.mean()
-        # sigma = self.tomogram.std()
-        # return mu - 6 * sigma, mu + 6 * sigma
-        return -200, +200
+    def clim(self):
+        mu = self.tomogram.mean()
+        sigma = self.tomogram.std()
+        return mu - 6 * sigma, \
+               mu + 6 * sigma
 
     def flatten_model(self):
         self.pertomo_model_is_flat[self.tn] = True
@@ -918,6 +917,7 @@ class Stratify:
         i = fns.index(self.tn)
         self.tn = fns[(i + increment) % len(fns)]
         self.load_tomogram(self.tn)
+        self.artist.set_clim(self.clim())
         self.draw_stuff()
 
     def write_depth_to_data(self):
