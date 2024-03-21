@@ -229,7 +229,7 @@ class Stratify:
             v, c = self.fit_line(np.array(ellipse_origins))
             return v, c
         except Exception as err:
-            self.warn(err)
+            # self.warn(err)
             return
 
     def draw_cell_axis_point(self):
@@ -803,19 +803,27 @@ class Stratify:
                 self.draw_cell_axis_point()
                 self.draw_ellipse_control_points()
             case ' ':  # Print information for this tomogram
-                summary = self.summarise_lamella()
-                if summary is not None:
-                    lam_vec, thickness = summary
-                summary = self.summarise_ellipse()
-                if summary is not None:
-                    cell_vec = summary
-                try:
+                self.flatten_model()
+
+                lamella_summary = self.summarise_lamella()
+                if lamella_summary is not None:
+                    lam_vec, _ = lamella_summary
+                else:
+                    print('No lamella model.')
+                    lam_vec = None
+
+                cell_summary = self.summarise_ellipse()
+                if cell_summary is not None:
+                    cell_vec = cell_summary
+                else:
+                    print('No cell model.')
+                    cell_vec = None
+                
+                if lam_vec is not None and cell_vec is not None:
                     inner = np.dot(lam_vec, cell_vec)  # Inner product
                     a = np.arccos(np.abs(inner))
                     print(f'Lamella and cell have dot-product {inner}, '
                           f'meaning they are at an angle of {np.degrees(a)}°.')
-                except NameError as err:
-                    print(err)
 
     def save(self):
         self.write_depth_to_data()
