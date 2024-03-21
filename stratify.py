@@ -16,6 +16,7 @@ import mrcfile
 import starfile
 import pandas as pd
 import itertools
+from typing import Optional
 
 if pd.__version__ == '2.1.0':
     raise Exception(f'This version of pandas ({pd.__version__})'
@@ -28,6 +29,8 @@ RMB = mpl.backend_bases.MouseButton(3)
 
 # ZYX
 YX, ZX, ZY = range(3)
+
+ELLIPSE_VIEW = YX
 
 def normalised(v: np.ndarray) -> np.ndarray:
     return v / mag(v)
@@ -392,7 +395,7 @@ class Stratify:
         # Text
         self.text = ax.text(w, h, '', color='lime', horizontalalignment='right')
 
-        # Ellipse mode
+        # Ellipse models
         self.ellipse_line,                = ax.plot([], [], 'r-')
         self.ellipse_center,              = ax.plot([], [], 'r+')
         self.ellipse_control_points_line, = ax.plot([], [], marker='o', linestyle='', color='blue')
@@ -416,8 +419,9 @@ class Stratify:
             case 1: return self.tomogram[:,self.i,:]  # ZX
             case 2: return self.tomogram[:,:,self.i]  # ZY
 
-    def init_models(self, ellipse_mode=False):
+    def init_models(self):
         tns = self.tomograms
+        # Initialise lamella models
         self.pertomopointlists = {tn: [{}, {}] for tn in tns}
         self.pertomomodels = {tn: [None, None] for tn in tns}
         self.pertomo_model_is_flat = {tn: False for tn in tns}
@@ -430,9 +434,8 @@ class Stratify:
                 if tn in self.pertomomodels:
                     self.pertomomodels[tn][face] = n, c
 
-        # Initialise ellipse mode
-        self.ELLIPSE_MODE = ellipse_mode
-        self.ellipse_control_points = {}
+        # Initialise ellipse models
+        self.ellipse_control_points = {tn: {} for tn in tns}
 
     def default_model(self):
         w, h, d = self.tomogram.shape
@@ -542,7 +545,7 @@ class Stratify:
 
         p = event.xdata, event.ydata  # Canvas coordinates
 
-        if self.ELLIPSE_MODE and self.viewaxis == YX:
+        if self.viewaxis == ELLIPSE_VIEW:
             if event.button == LMB:
                 if self.tn not in self.ellipse_control_points:
                     self.ellipse_control_points[self.tn] = {}
@@ -597,9 +600,18 @@ class Stratify:
         w, h = img.shape
         self.artist.set_extent((0 - 0.5, h - 0.5, w - 0.5, 0 - 0.5))
 
-    def change_viewaxis(self, to=None):
-        self.viewaxis = (self.viewaxis + 1) % 3 if to is None else to
-        self.i = int(np.clip(self.i, 0, self.tomogram.shape[self.viewaxis] - 1))
+    def change_viewaxis(self, axis: Optional[int] = None):
+
+        match axis:
+            case int(axis):
+                self.viewaxis = axis
+            case None:
+                self.viewaxis += 1
+        self.viewaxis %= 3
+
+        # self.i = int(np.clip(self.i, 0, self.tomogram.shape[self.viewaxis] - 1))
+        self.i = self.tomogram.shape[self.viewaxis] // 2 // self.istep * self.istep
+
         self.reshape_window()
         self.draw_slice()
         self.draw_model()
@@ -760,7 +772,7 @@ class Stratify:
             case 'down' | 'pagedown':
                 self.decrement_slice()
             case 'x':
-                self.change_viewaxis()
+                self.change_viewaxis(self.viewaxis + 1)
             case 'u':
                 # Remove last upper point added on this slice
                 self.remove_point(0)
@@ -794,36 +806,39 @@ class Stratify:
                 self.display_depth_histogram()
             case 'ctrl+s':
                 self.save()
-            case 'e':  # Toggle ellipse mode
-                self.ELLIPSE_MODE = not self.ELLIPSE_MODE
-                if self.ELLIPSE_MODE:
-                    self.change_viewaxis(0)
-                    self.change_slice(self.tomogram.shape[self.viewaxis] // 2 // self.istep * self.istep)
+            case 'e':  # Go to ellipse view
+                if self.viewaxis != ELLIPSE_VIEW:
+                    self.change_viewaxis(ELLIPSE_VIEW)
                 self.draw_ellipse()
                 self.draw_cell_axis_point()
                 self.draw_ellipse_control_points()
-            case ' ':  # Print information for this tomogram
-                self.flatten_model()
+            case ' ':
+                self.summarise()
 
-                lamella_summary = self.summarise_lamella()
-                if lamella_summary is not None:
-                    lam_vec, _ = lamella_summary
-                else:
-                    print('No lamella model.')
-                    lam_vec = None
+    def summarise(self):
+        ''' Print information for models in this tomogram.
+        '''
+        self.flatten_model()
 
-                cell_summary = self.summarise_ellipse()
-                if cell_summary is not None:
-                    cell_vec = cell_summary
-                else:
-                    print('No cell model.')
-                    cell_vec = None
-                
-                if lam_vec is not None and cell_vec is not None:
-                    inner = np.dot(lam_vec, cell_vec)  # Inner product
-                    a = np.arccos(np.abs(inner))
-                    print(f'Lamella and cell have dot-product {inner}, '
-                          f'meaning they are at an angle of {np.degrees(a)}°.')
+        lamella_summary = self.summarise_lamella()
+        if lamella_summary is not None:
+            lam_vec, _ = lamella_summary
+        else:
+            print('No lamella model.')
+            lam_vec = None
+
+        cell_summary = self.summarise_ellipse()
+        if cell_summary is not None:
+            cell_vec = cell_summary
+        else:
+            print('No cell model.')
+            cell_vec = None
+        
+        if lam_vec is not None and cell_vec is not None:
+            inner = np.dot(lam_vec, cell_vec)  # Inner product
+            a = np.arccos(np.abs(inner))
+            print(f'Lamella and cell have dot-product {inner}, '
+                    f'meaning they are at an angle of {np.degrees(a)}°.')
 
     def save(self):
         self.write_depth_to_data()
