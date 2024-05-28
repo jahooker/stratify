@@ -58,7 +58,12 @@ class Stratify:
         self.tomograms = sorted(itertools.chain.from_iterable(
             glob.glob(f'{self.tomograms_directory}/*.{suffix}')
             for suffix in self.recognised_tomogram_suffixes))
+        self.figscale = 6
+        self.fig = plt.figure('Stratify', figsize=(1, 1))
+        self.fig.canvas.manager.window.move(200, 200)
+        self.viewaxis = 0
         self.load_tomogram(self.tomograms[0])
+        self.draw_title()
         self.init_models()
         self.init_artists()
         self.init_interaction()
@@ -67,6 +72,16 @@ class Stratify:
         self.draw_ellipse()
         self.draw_cell_axis_point()
         self.draw_ellipse_control_points()
+        self.reshape_window()
+
+    def draw_title(self):
+        w, h = self.figsize()
+        try:
+            y = 1.0 - 0.2 / h
+        except ZeroDivisionError as err:
+            print(err)
+            y = 1.0
+        self.fig.gca().set_title(self.tn, color='white', loc='center', y=y, pad=6, va='top')
 
     # Methods for notifying the user.
 
@@ -80,17 +95,15 @@ class Stratify:
         '''Inform the user.'''
         print(msg)
 
-    def get_ellipse_control_points(self, i=None):
-        # Abort if we aren't in XY view
-        i = self.i if i is None else i
-        if self.viewaxis != YX: return []
+    def get_ellipse_control_points(self, i):
         if  self.tn in self.ellipse_control_points \
         and i       in self.ellipse_control_points[self.tn]:
             return self.ellipse_control_points[self.tn][i]
         return []
 
     def draw_ellipse_control_points(self):
-        xy = self.get_ellipse_control_points()
+        if self.viewaxis != ELLIPSE_VIEW: return
+        xy = self.get_ellipse_control_points(self.i)
         line = self.ellipse_control_points_line
         line.set_data([x for x, y in xy], [y for x, y in xy])
 
@@ -304,6 +317,7 @@ class Stratify:
         return 'rlnTomoName' if self.tomo else 'rlnMicrographName'
 
     def init_interaction(self):
+        self.DISPLAY_MOUSE_COORDINATES = False
         # Reclaim some keys for our own use
         plt.rcParams["keymap.save"].remove('s')
         plt.rcParams["keymap.save"].remove('ctrl+s')
@@ -313,9 +327,11 @@ class Stratify:
         plt.rcParams["keymap.yscale"].remove('l')
         plt.rcParams["keymap.quit"].remove('q')
         self.cids = [
-            self.fig.canvas.mpl_connect('button_press_event', self.onclick),
-            self.fig.canvas.mpl_connect('key_press_event', self.onkeydown),
-            self.fig.canvas.mpl_connect('scroll_event', self.onscroll),
+            self.fig.canvas.mpl_connect('button_press_event',  self.onclick  ),
+            self.fig.canvas.mpl_connect(   'key_press_event',  self.onkeydown),
+            self.fig.canvas.mpl_connect( 'key_release_event',  self.onkeyup  ),
+            self.fig.canvas.mpl_connect('motion_notify_event', self.onmove  ),
+            self.fig.canvas.mpl_connect(      'scroll_event',  self.onscroll ),
         ]
         self.PRIMED2QUIT = False
 
@@ -368,10 +384,6 @@ class Stratify:
         assert self.canvas_size(self.viewaxis, self.tomogram.shape) \
             == tuple(reversed(img.shape))
 
-        self.figscale = 6
-        self.fig = plt.figure('Stratify', figsize=self.figsize())
-        self.fig.canvas.manager.window.move(200, 200)
-
         w, h = img.shape
         ax = self.fig.gca()
         vmin, vmax = self.clim()
@@ -396,6 +408,7 @@ class Stratify:
         # Particles
         self.scatter = ax.scatter([], [], marker='o', s=100, color='white', linewidths=1)
         # Text
+        self.mouse_text = ax.text(0, 0, '', color='lime')
         self.text = ax.text(w, h, '', color='lime', horizontalalignment='right')
 
         # Ellipse models
@@ -415,6 +428,8 @@ class Stratify:
         return x, y
 
     def figsize(self) -> tuple[float, float]:
+        ''' Figure size (in inches).
+        '''
         w, h, d = self.tomogram.shape
         match self.viewaxis:
             case 0: figh, figw = h, d  # YX
@@ -580,6 +595,25 @@ class Stratify:
                 self.add_point(p, pl1)
                 self.draw_points(pl1, self.markers[1])
 
+    def onmove(self, event):
+        if self.DISPLAY_MOUSE_COORDINATES:
+            self.show_mouse_text(event)
+        else:
+            self.hide_mouse_text()
+
+    def show_mouse_text(self, event):
+        self.DISPLAY_MOUSE_COORDINATES = True
+        w, h = self.canvas_size(self.viewaxis, self.tomogram.shape)
+        scale = 6 / self.figscale
+        x, y =     event.x * scale, \
+                h - event.y * scale
+        self.mouse_text.set_position((x, y))
+        self.mouse_text.set_text(f'{x:.1f} {y:.1f}')
+
+    def hide_mouse_text(self):
+        self.DISPLAY_MOUSE_COORDINATES = False
+        self.mouse_text.set_text('')
+
     def onscroll(self, event):
         self.defuse_quit()
         match event.button:
@@ -639,6 +673,7 @@ class Stratify:
         # self.tomogram = self.tomogram.transpose(axes)
         self.tomogram = np.rot90(self.tomogram, axes=axes)
         self.reshape_window()
+        self.i %= (n := self.tomogram.shape[self.viewaxis])
         self.draw_slice()
         self.draw_model()
         self.draw_particles()
@@ -649,6 +684,7 @@ class Stratify:
     def reshape_window(self, delta_inches: float = 0):
         self.figscale += delta_inches
         self.fig.set_size_inches(self.figsize())
+        self.draw_title()
 
     def clim(self):
         mu = self.tomogram.mean()
@@ -834,9 +870,16 @@ class Stratify:
                 self.draw_ellipse_control_points()
             case ' ':
                 self.summarise()
+            case 'shift':
+                self.show_mouse_text(event)
             case other:
                 # XXX Maybe handle this?
                 pass
+
+    def onkeyup(self, event):
+        match event.key:
+            case 'shift':
+                self.hide_mouse_text()
 
     def summarise(self):
         ''' Print information for models in this tomogram.
@@ -917,6 +960,7 @@ class Stratify:
         i = fns.index(self.tn)
         self.tn = fns[(i + increment) % len(fns)]
         self.load_tomogram(self.tn)
+        self.draw_title()
         self.artist.set_clim(self.clim())
         self.draw_stuff()
 
