@@ -401,7 +401,7 @@ class Stratify:
                                  alpha=0.0, vmin=0.0, vmax=1.0)
         ax.set_xticks(())
         ax.set_yticks(())
-        xlabel, ylabel = ('XZ', 'XY', 'YZ')[self.viewaxis]
+        xlabel, ylabel = self.xylabels()
         ax.set_xlabel(xlabel)
         ax.set_ylabel(ylabel)
         hi = self.continuous_cmap(1.0)
@@ -417,6 +417,11 @@ class Stratify:
         # Text
         self.mouse_text = ax.text(0, 0, '', color='lime')
         self.text = ax.text(w, h, '', color='lime', horizontalalignment='right')
+        # Display the viewaxis in the upper right corner
+        self.axes_text = ax.text(1.0, 1.0, f'{xlabel}{ylabel}',
+                                 fontsize=12, color='white',
+                                 horizontalalignment='right', verticalalignment='top', transform=ax.transAxes)
+        w, h = self.canvas_size(self.viewaxis, self.tomogram.shape)
 
         # Ellipse models
         self.ellipse_line,                = ax.plot([], [], 'r-')
@@ -424,6 +429,11 @@ class Stratify:
         self.ellipse_control_points_line, = ax.plot([], [], marker='o', linestyle='', color='blue')
         self.cell_axis_point,             = ax.plot([], [], marker='+', color='lime')
         return ax
+
+    def xylabels(self, viewaxis: int = None) -> tuple[str, str]:
+        assert viewaxis is None and self.viewaxis in range(3) or viewaxis in range(3)
+        viewaxis = self.viewaxis if viewaxis is None else viewaxis
+        return tuple(('XY', 'XZ', 'YZ')[self.viewaxis])
 
     def canvas_size(self, viewaxis: int, shape: tuple[int, int, int]) \
     -> tuple[int, int]:
@@ -519,16 +529,9 @@ class Stratify:
             N = len(particles2render)
             # print(f'{N} particles within {hownear} px of slice {self.i}')
             scale = self.per_particle_scale()[these]
-            keys = ('rlnCenteredCoordinateXAngst',
-                    'rlnCenteredCoordinateYAngst',
-                    'rlnCenteredCoordinateZAngst') \
-                    if self.isRELION5() else \
-                    ('rlnCoordinateX',
-                     'rlnCoordinateY',
-                     'rlnCoordinateZ')
-            xyz = np.array((particles2render[keys[0]],
-                            particles2render[keys[1]],
-                            particles2render[keys[2]]))
+            keys = self.rlnCenteredCoordinateAngstKeys() if self.isRELION5() else \
+                   self.rlnCoordinateKeys()
+            xyz = np.array(tuple(particles2render[keys[i]] for i in range(3)))
             assert xyz.shape == (3, N)
             if self.isRELION5():
                 xyz /= self.tomogram_angpix  # A to px
@@ -618,21 +621,23 @@ class Stratify:
     def isRELION5(self):
         # TODO Detect this more intelligently / reliably
         return any(key in self.particles.columns.tolist()
-                   for key in ('rlnCenteredCoordinateXAngst',
-                               'rlnCenteredCoordinateYAngst',
-                               'rlnCenteredCoordinateZAngst'))
+                   for key in self.rlnCenteredCoordinateAngstKeys())
 
-    def rlnCoordinate(self):
-        keys = ('rlnCoordinateZ',
-                'rlnCoordinateY',
-                'rlnCoordinateX')
-        return keys[self.viewaxis]
+    def rlnCoordinateKeys(self):
+        return tuple(f'rlnCoordinate{x}' for x in 'XYZ')
 
-    def rlnCenteredCoordinateAngst(self):
-        keys = ('rlnCenteredCoordinateZAngst',
-                'rlnCenteredCoordinateYAngst',
-                'rlnCenteredCoordinateXAngst')
-        return keys[self.viewaxis]
+    def rlnCenteredCoordinateAngstKeys(self):
+        return tuple(f'rlnCenteredCoordinate{x}Angst' for x in 'XYZ')
+
+    def rlnCoordinate(self, viewaxis: int = None) -> str:
+        assert viewaxis is None and self.viewaxis in range(3) or viewaxis in range(3)
+        viewaxis = self.viewaxis if viewaxis is None else viewaxis
+        return self.rlnCoordinateKeys()[2-viewaxis]
+
+    def rlnCenteredCoordinateAngst(self, viewaxis: int = None) -> str:
+        assert viewaxis is None and self.viewaxis in range(3) or viewaxis in range(3)
+        viewaxis = self.viewaxis if viewaxis is None else viewaxis
+        return self.rlnCenteredCoordinateAngstKeys()[2-viewaxis]
 
     @property
     def current_model(self):
@@ -738,10 +743,15 @@ class Stratify:
         self.reshape_window()
         self.draw_slice()
         self.draw_model()
+        self.write_viewaxis()
         self.draw_particles()
         self.draw_ellipse()
         self.draw_cell_axis_point()
         self.draw_ellipse_control_points()
+
+    def write_viewaxis(self):
+        xlabel, ylabel = self.xylabels()
+        self.axes_text.set_text(f'{xlabel}{ylabel}')
 
     def rotate_tomogram(self, axes=(0, 1)):
         # self.tomogram = self.tomogram.transpose(axes)
@@ -1041,9 +1051,7 @@ class Stratify:
     def write_depth_to_data(self):
         particles = self.particles
         scale = self.per_particle_scale()[:,None]
-        xyz = scale * np.array(particles[['rlnCoordinateX',
-                                          'rlnCoordinateY',
-                                          'rlnCoordinateZ']])
+        xyz = scale * np.array(particles[self.rlnCoordinateKeys()])
         if 'Depth' not in self.data['particles']:
             self.data['particles']['Depth'] = np.inf
         nanometers = self.tomogram_angpix / 10
