@@ -40,6 +40,8 @@ def mag(v):
 
 class Stratify:
 
+    help = __doc__
+
     recognised_tomogram_suffixes = ['mrc', 'rec']
 
     continuous_cmap = plt.get_cmap('viridis')  # To indicate e.g. FIB damage
@@ -47,7 +49,8 @@ class Stratify:
 
     def __init__(self, tomograms_directory: str, data: dict = None):
         self.tomograms_directory = tomograms_directory.rstrip('/')
-        assert os.path.isdir(self.tomograms_directory), f'{self.tomograms_directory} is not a directory!'
+        if not os.path.isdir(self.tomograms_directory):
+            raise f'{self.tomograms_directory} is not a directory!'
         self.data = data or {}  # data.copy()?
         self.tomo = 'particles' in self.data and 'rlnTomoName' in self.data['particles']  # Are we using --tomo in RELION?
         if not self.tomo and 'particles' in self.data \
@@ -65,7 +68,7 @@ class Stratify:
         self.load_tomogram(self.tomograms[0])
         self.draw_title()
         self.init_models()
-        self.init_artists()
+        self.init_artists(viewaxis=0)
         self.init_interaction()
         self.draw_particles()
         self.draw_model()
@@ -314,7 +317,7 @@ class Stratify:
 
     @property
     def TomoNameKey(self) -> str:
-        return 'rlnTomoName' if self.tomo else 'rlnMicrographName'
+        return 'rlnTomoName' if self.tomo or self.isRELION5() else 'rlnMicrographName'
 
     def init_interaction(self):
         self.DISPLAY_MOUSE_COORDINATES = False
@@ -339,9 +342,13 @@ class Stratify:
         these = self.data['particles'][self.TomoNameKey] == self.tn
         return self.data['particles'][these]
 
-    def current_particle_selection(self):
+    def particles_in_current_tomogram(self):
         if self.data:
-            return self.data['particles'][self.TomoNameKey] == self.tn
+            if self.isRELION5():
+                tomoname = self.data['particles'][self.TomoNameKey]
+                return tomoname.apply(lambda tn: f'rec_{tn}.mrc') == os.path.basename(self.tn)
+            else:
+                return self.data['particles'][self.TomoNameKey] == self.tn
 
     def fn2tn(self, fn, suffix='mrc'):
         return fn.split('/')[-1].removesuffix(f'.{suffix}')
@@ -361,7 +368,7 @@ class Stratify:
             self.tomogram_angpix = x
         i = self.tomograms.index(fn)
         if self.data:
-            n = self.current_particle_selection().value_counts().get(True, 0)
+            n = self.particles_in_current_tomogram().value_counts().get(True, 0)
             self.inform(f'Loaded tomogram {i+1}/{len(self.tomograms)} ({self.tn}) ' \
                         f'with {n} particles.')
         else:
@@ -512,13 +519,37 @@ class Stratify:
             N = len(particles2render)
             # print(f'{N} particles within {hownear} px of slice {self.i}')
             scale = self.per_particle_scale()[these]
-            xyz = scale * np.array((particles2render['rlnCoordinateX'],
-                                    particles2render['rlnCoordinateY'],
-                                    particles2render['rlnCoordinateZ']))
+            keys = ('rlnCenteredCoordinateXAngst',
+                    'rlnCenteredCoordinateYAngst',
+                    'rlnCenteredCoordinateZAngst') \
+                    if self.isRELION5() else \
+                    ('rlnCoordinateX',
+                     'rlnCoordinateY',
+                     'rlnCoordinateZ')
+            xyz = np.array((particles2render[keys[0]],
+                            particles2render[keys[1]],
+                            particles2render[keys[2]]))
             assert xyz.shape == (3, N)
+            if self.isRELION5():
+                xyz /= self.tomogram_angpix  # A to px
+                w, h, d = self.tomogram.shape
+                xyz[0] += d / 2
+                xyz[1] += h / 2
+                xyz[2] += w / 2
+                # print('xyz', '\n',
+                #     xyz[0].min(), xyz[0].max(), '\n',
+                #     xyz[1].min(), xyz[1].max(), '\n',
+                #     xyz[2].min(), xyz[2].max(), '\n')
+            else:
+                xyz *= scale
 
         # Position scatter points
-        self.scatter.set_offsets(xyz[((0,1), (0,2), (1,2))[self.viewaxis],:].T)
+        ij = ((0,1), (0,2), (1,2))[self.viewaxis]
+        offsets = xyz[ij,:].T
+        # print('offsets', '\n',
+        #       offsets[0].min(), offsets[0].max(), '\n',
+        #       offsets[1].min(), offsets[1].max(), '\n')
+        self.scatter.set_offsets(offsets)
 
         # Colour scatter points
         if COLOR_RANDOMLY:
@@ -541,24 +572,67 @@ class Stratify:
         else:
             # NOTE Rather than using self.scatter.set_alpha, which can be problematic,
             # we just modify the alpha channel and use self.scatter.set_color
-            x = np.abs(particles2render[self.rlnCoordinate()] * scale - self.i).to_numpy()
+            if self.isRELION5():
+                n = self.tomogram.shape[self.viewaxis]
+                a = particles2render[self.rlnCenteredCoordinateAngst()] / self.tomogram_angpix + n / 2
+                x = np.abs(a - self.i).to_numpy()
+            else:
+                x = np.abs(particles2render[self.rlnCoordinate()] * scale - self.i).to_numpy()
             colors = self.scatter.get_facecolor()
             if colors.shape[0] == 1:
                 colors = colors.repeat(N).reshape(N, 4)
-            colors[:,3] = np.clip(1 - x / 5, 0, 1)
-            self.scatter.set_color((0,0,0,0))
+            renderlimit = 5  # in tomogram pixels
+            colors[:,3] = np.clip(1 - x / renderlimit, 0, 1)
+            self.scatter.set_color((0, 0, 0, 0))
             self.scatter.set_edgecolor(colors)
 
     def random_colors(self, N):
         return np.clip(np.random.randn(N, 3) / 3 + 0.5, 0, 1)
 
     def near_current_slice(self, hownear):
+        ''' Return a binary mask of which particles are "near" the "current" slice
+            (for some definition of "near" and "current").
+        '''
         scale = self.per_particle_scale()
-        return self.current_particle_selection() & (
-            np.abs(self.particles[self.rlnCoordinate()] * scale - self.i) <= hownear)
+        try:
+            those_in_tomogram = self.particles_in_current_tomogram()
+            # print('self.i', self.i)
+            # print('scale', scale)
+            # print('self.particles[self.rlnCoordinate()]', self.particles[self.rlnCoordinate()])
+            # print('self.particles[self.rlnCoordinate()].max()', (self.particles[self.rlnCoordinate()]).max())
+            # print('self.particles[self.rlnCoordinate()].min()', (self.particles[self.rlnCoordinate()]).min())
+            # print('self.particles[self.rlnCoordinate()].mean()', (self.particles[self.rlnCoordinate()]).mean())
+            if self.isRELION5():
+                n = self.tomogram.shape[self.viewaxis]
+                a = (self.particles[self.rlnCenteredCoordinateAngst()] / 10 + n / 2)
+                nearness = np.abs(a - self.i)
+            else:
+                nearness = np.abs(self.particles[self.rlnCoordinate()] * scale - self.i)
+            those_near_slice = nearness <= hownear
+            return those_in_tomogram & those_near_slice
+        except KeyError as err:
+            if err.args == (self.rlnCoordinate(),):
+                print(err.args)
+                exit()
+
+    def isRELION5(self):
+        # TODO Detect this more intelligently / reliably
+        return any(key in self.particles.columns.tolist()
+                   for key in ('rlnCenteredCoordinateXAngst',
+                               'rlnCenteredCoordinateYAngst',
+                               'rlnCenteredCoordinateZAngst'))
 
     def rlnCoordinate(self):
-        return ('rlnCoordinateZ', 'rlnCoordinateY', 'rlnCoordinateX')[self.viewaxis]
+        keys = ('rlnCoordinateZ',
+                'rlnCoordinateY',
+                'rlnCoordinateX')
+        return keys[self.viewaxis]
+
+    def rlnCenteredCoordinateAngst(self):
+        keys = ('rlnCenteredCoordinateZAngst',
+                'rlnCenteredCoordinateYAngst',
+                'rlnCenteredCoordinateXAngst')
+        return keys[self.viewaxis]
 
     @property
     def current_model(self):
@@ -985,8 +1059,11 @@ class Stratify:
                 scale = 1
                 print(f'Warning: no optics block. Scale set to {scale}.')
             else:
-                scale = self.optics['rlnImagePixelSize'][0] \
-                    / self.optics['rlnTomoSubtomogramBinning'][0] / self.tomogram_angpix
+                if self.isRELION5():
+                    scale = self.tomogram_angpix
+                else:
+                    scale = self.optics['rlnImagePixelSize'][0] \
+                        / self.optics['rlnTomoSubtomogramBinning'][0] / self.tomogram_angpix
             return scale * np.ones(N)
         else:
             return self.particles['rlnDetectorPixelSize'] \
@@ -1089,6 +1166,10 @@ if __name__ == '__main__':
     # plt.show()
     # exit()
 
+    if any(h in sys.argv for h in ('--help', '-h')):
+        print(Stratify.help)
+        exit()
+
     try:
         _, tomogram_directory, star_filename, *args = sys.argv
         data = starfile.read(star_filename, always_dict=True)
@@ -1099,7 +1180,7 @@ if __name__ == '__main__':
             _, tomogram_directory, *args = sys.argv
             data = {}
         except ValueError:
-            print(__doc__)
+            print(Stratify.help)
             exit()
 
     routine = Stratify(tomogram_directory, data)
