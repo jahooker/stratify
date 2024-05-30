@@ -10,6 +10,7 @@ import sys
 import glob
 import matplotlib as mpl
 import matplotlib.pyplot as plt
+import matplotlib.patheffects as pe
 import PyQt5
 import numpy as np
 import mrcfile
@@ -74,6 +75,7 @@ class Stratify:
         self.draw_model()
         self.draw_ellipse()
         self.draw_cell_axis_point()
+        self.ELLIPSE_MODE = False
         self.draw_ellipse_control_points()
         self.reshape_window()
 
@@ -84,7 +86,8 @@ class Stratify:
         except ZeroDivisionError as err:
             print(err)
             y = 1.0
-        self.fig.gca().set_title(self.tn, color='white', loc='center', y=y, pad=6, va='top')
+        self.fig.gca().set_title(self.tn, color='white', loc='center', y=y,
+                                 verticalalignment='top', path_effects=[pe.withStroke(linewidth=4, foreground='black')])
 
     # Methods for notifying the user.
 
@@ -418,9 +421,13 @@ class Stratify:
         self.mouse_text = ax.text(0, 0, '', color='lime')
         self.text = ax.text(w, h, '', color='lime', horizontalalignment='right')
         # Display the viewaxis in the upper right corner
-        self.axes_text = ax.text(1.0, 1.0, f'{xlabel}{ylabel}',
+        # w, h, d = self.tomogram.shape
+        print('wh', w, h)
+        self.axes_text = ax.text(x=w - 40, y=40, s=f'{xlabel}{ylabel}',
                                  fontsize=12, color='white',
-                                 horizontalalignment='right', verticalalignment='top', transform=ax.transAxes)
+                                #  transform=ax.transAxes,
+                                #  horizontalalignment='right', verticalalignment='top',
+                                 path_effects=[pe.withStroke(linewidth=4, foreground='black')])
         w, h = self.canvas_size(self.viewaxis, self.tomogram.shape)
 
         # Ellipse models
@@ -654,15 +661,11 @@ class Stratify:
 
         if self.viewaxis == ELLIPSE_VIEW:
             if event.button == LMB:
-                if self.tn not in self.ellipse_control_points:
-                    self.ellipse_control_points[self.tn] = {}
-                if self.i not in self.ellipse_control_points[self.tn]:
-                    self.ellipse_control_points[self.tn][self.i] = []
-                ctrl_pts = self.ellipse_control_points[self.tn][self.i]
-                ctrl_pts.append(p)
-                self.draw_ellipse()
-                self.draw_cell_axis_point()
-                self.draw_ellipse_control_points()
+                if self.ELLIPSE_MODE:
+                    self.add_ellipse_control_point(p)
+                    self.draw_ellipse()
+                    self.draw_cell_axis_point()
+                    self.draw_ellipse_control_points()
 
         else:
             # TODO Remove ZY requirement for viewaxis
@@ -673,6 +676,14 @@ class Stratify:
             if event.button == RMB and self.viewaxis == ZY:
                 self.add_point(p, pl1)
                 self.draw_points(pl1, self.markers[1])
+
+    def add_ellipse_control_point(self, p: tuple[int, int]):
+        if self.tn not in self.ellipse_control_points:
+            self.ellipse_control_points[self.tn] = {}
+        if self.i not in self.ellipse_control_points[self.tn]:
+            self.ellipse_control_points[self.tn][self.i] = []
+        ctrl_pts = self.ellipse_control_points[self.tn][self.i]
+        ctrl_pts.append(p)
 
     def onmove(self, event):
         if self.DISPLAY_MOUSE_COORDINATES:
@@ -947,11 +958,7 @@ class Stratify:
             case 'ctrl+s':
                 self.save()
             case 'e':  # Go to ellipse view
-                if self.viewaxis != ELLIPSE_VIEW:
-                    self.change_viewaxis(ELLIPSE_VIEW)
-                self.draw_ellipse()
-                self.draw_cell_axis_point()
-                self.draw_ellipse_control_points()
+                self.toggle_ellipse_mode()
             case ' ':
                 self.summarise()
             case 'shift':
@@ -964,6 +971,16 @@ class Stratify:
         match event.key:
             case 'shift':
                 self.hide_mouse_text()
+
+    def toggle_ellipse_mode(self):
+        self.ELLIPSE_MODE = not self.ELLIPSE_MODE
+        print(f"{self.ELLIPSE_MODE and 'Activating' or 'Deactivating'} Ellipse Mode.")
+        if self.ELLIPSE_MODE:
+            if self.viewaxis != ELLIPSE_VIEW:
+                self.change_viewaxis(ELLIPSE_VIEW)
+            self.draw_ellipse()
+            self.draw_cell_axis_point()
+            self.draw_ellipse_control_points()
 
     def summarise(self):
         ''' Print information for models in this tomogram.
