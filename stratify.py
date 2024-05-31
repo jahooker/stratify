@@ -696,24 +696,24 @@ class Stratify:
         self.defuse_quit()
 
         p = event.xdata, event.ydata  # Canvas coordinates
+        pl0, pl1 = self.pertomopointlists[self.tn]
 
-        if self.viewaxis == ELLIPSE_VIEW:
-            if event.button == LMB:
-                if self.ELLIPSE_MODE:
+        match event.button:
+            case mpl.backend_bases.MouseButton(1):  # LMB
+                if self.viewaxis == ELLIPSE_VIEW and self.ELLIPSE_MODE:
                     self.add_ellipse_control_point(p)
                     self.draw_ellipse()
                     self.draw_cell_axis_point()
                     self.draw_ellipse_control_points()
+                if self.viewaxis == ZY and self.SURFACE_MODE:
+                    # TODO Remove ZY requirement for viewaxis
+                    self.add_point(self.slice_index(), p, pl0)
+                    self.draw_points(pl0, self.markers[0])
 
-        else:
-            # TODO Remove ZY requirement for viewaxis
-            pl0, pl1 = self.pertomopointlists[self.tn]
-            if event.button == LMB and self.viewaxis == ZY:
-                self.add_point(p, pl0)
-                self.draw_points(pl0, self.markers[0])
-            if event.button == RMB and self.viewaxis == ZY:
-                self.add_point(p, pl1)
-                self.draw_points(pl1, self.markers[1])
+            case mpl.backend_bases.MouseButton(3):  # RMB
+                if self.viewaxis == ZY and self.SURFACE_MODE:
+                    self.add_point(self.slice_index(), p, pl1)
+                    self.draw_points(pl1, self.markers[1])
 
     def add_ellipse_control_point(self, p: tuple[int, int]):
         if self.tn not in self.ellipse_control_points:
@@ -750,11 +750,9 @@ class Stratify:
             case 'down':
                 self.decrement_slice()
 
-    def add_point(self, point, pointlist):
-        if self.i in pointlist:
-            pointlist[self.i].append(point)
-        else:
-            pointlist[self.i] = [point]
+    def add_point(self, i: int, point: tuple[float, float], pointlist: list[tuple[float, float]]):
+        pointlist[i] = pointlist.get(i, [])
+        pointlist[i].append(point)
 
     def change_slice(self, i: int):
         n = self.max_slice_index()
