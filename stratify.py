@@ -118,7 +118,7 @@ class Stratify:
 
     def draw_ellipse_control_points(self):
         if self.viewaxis != ELLIPSE_VIEW: return
-        xy = self.get_ellipse_control_points(self.i)
+        xy = self.get_ellipse_control_points(self.slice_index())
         line = self.ellipse_control_points_line
         line.set_data([x for x, y in xy], [y for x, y in xy])
 
@@ -131,7 +131,7 @@ class Stratify:
 
     def fit_ellipse(self, i=None):
 
-        i = self.i if i is None else i
+        i = self.slice_index() if i is None else i
         ctrl_pts = self.get_ellipse_control_points(i)
         # Abort if there aren't enough control points
         if len(ctrl_pts) < 4:
@@ -276,7 +276,7 @@ class Stratify:
 
         # Viewing plane
         vp = np.array((0, 0,      1))  # Normal vector
-        cp = np.array((0, 0, self.i))  # View origin as arbitrary point
+        cp = np.array((0, 0, self.slice_index()))  # View origin as arbitrary point
 
         meet = self.line_plane_intersection((v, c), (vp, cp))
         if meet is None:
@@ -284,7 +284,7 @@ class Stratify:
             self.cell_axis_point.set_data([], [])
         else:
             x, y, z = meet
-            assert np.isclose(z, self.i)
+            assert np.isclose(z, self.slice_index())
             self.cell_axis_point.set_data([x], [y])
             self.text.set_position((x, y))
             self.text.set_text(f'{x:.1f}, {y:.1f}')
@@ -398,7 +398,9 @@ class Stratify:
         self.viewaxis = viewaxis
         assert self.viewaxis in range(3)
         self.istep = istep
-        self.i = self.tomogram.shape[self.viewaxis] // 2 // self.istep * self.istep  # Center to the nearest step
+        self.ijk = list(self.tomogram.shape[i] // 2 // self.istep * self.istep
+                         for i in range(3))
+                         # Center to the nearest step
         img = self.slice_tomogram()
         assert self.canvas_size(self.viewaxis, self.tomogram.shape) \
             == tuple(reversed(img.shape))
@@ -473,14 +475,32 @@ class Stratify:
         return self.figscale * figw / 600, \
                self.figscale * figh / 600
 
+    @property
+    def i(self): return self.ijk[0]
+
+    @i.setter
+    def i(self, value: int): self.ijk[0] = value
+
+    @property
+    def j(self): return self.ijk[1]
+
+    @j.setter
+    def j(self, value: int): self.ijk[0] = value
+
+    @property
+    def k(self): return self.ijk[2]
+
+    @k.setter
+    def k(self, value: int): self.ijk[0] = value
+
     def slice_tomogram(self) -> np.ndarray:
         ''' Return the current slice of the current tomogram.
         '''
         w, h, d = self.tomogram.shape
         match self.viewaxis:
             case 0: return self.tomogram[self.i,:,:]  # YX
-            case 1: return self.tomogram[:,self.i,:]  # ZX
-            case 2: return self.tomogram[:,:,self.i]  # ZY
+            case 1: return self.tomogram[:,self.j,:]  # ZX
+            case 2: return self.tomogram[:,:,self.k]  # ZY
 
     def init_models(self):
         tns = self.tomograms
@@ -512,7 +532,7 @@ class Stratify:
         y = np.arange(0, h + 1, step)
         z = np.arange(0, w + 1, step)
         yz = np.array(np.meshgrid(y, z)).T
-        x = np.full((len(y), len(z), 1), self.i)
+        x = np.full((len(y), len(z), 1), self.slice_index())
         xyz = np.dstack((x, yz)).T.reshape(3, -1)
         N = len(y) * len(z)
         assert xyz.shape == (3, N)
@@ -521,11 +541,11 @@ class Stratify:
     def draw_points(self, points: dict[int, np.ndarray], artist: artist.Artist):
         # Only draw points in ZY view
         if self.viewaxis != ZY \
-        or self.i not in points \
-        or not points[self.i]:
+        or self.slice_index() not in points \
+        or not points[self.slice_index()]:
             return self.undraw_points(artist)
 
-        xy = np.array(points[self.i]).T
+        xy = np.array(points[self.slice_index()]).T
         artist.set_data(xy[0], xy[1])
 
     def undraw_points(self, artist: artist.Artist):
@@ -547,7 +567,8 @@ class Stratify:
             these = self.near_current_slice(hownear)
             particles2render = self.particles[these]
             N = len(particles2render)
-            # print(f'{N} particles within {hownear} px of slice {self.i}')
+            if False:
+                print(f'{N} particles within {hownear} px of slice {self.slice_index()}')
             scale = self.per_particle_scale()[these]
             keys = self.rlnCenteredCoordinateAngstKeys() if self.isRELION5() else \
                    self.rlnCoordinateKeys()
@@ -596,11 +617,11 @@ class Stratify:
             # NOTE Rather than using self.scatter.set_alpha, which can be problematic,
             # we just modify the alpha channel and use self.scatter.set_color
             if self.isRELION5():
-                n = self.tomogram.shape[self.viewaxis]
+                n = self.max_slice_index()
                 a = particles2render[self.rlnCenteredCoordinateAngst()] / self.tomogram_angpix + n / 2
-                x = np.abs(a - self.i).to_numpy()
+                x = np.abs(a - self.slice_index()).to_numpy()
             else:
-                x = np.abs(particles2render[self.rlnCoordinate()] * scale - self.i).to_numpy()
+                x = np.abs(particles2render[self.rlnCoordinate()] * scale - self.slice_index()).to_numpy()
             colors = self.scatter.get_facecolor()
             if colors.shape[0] == 1:
                 colors = colors.repeat(N).reshape(N, 4)
@@ -623,18 +644,18 @@ class Stratify:
         scale = self.per_particle_scale()
         try:
             those_in_tomogram = self.particles_in_current_tomogram()
-            # print('self.i', self.i)
+            # print('self.slice_index()', self.slice_index())
             # print('scale', scale)
             # print('self.particles[self.rlnCoordinate()]', self.particles[self.rlnCoordinate()])
             # print('self.particles[self.rlnCoordinate()].max()', (self.particles[self.rlnCoordinate()]).max())
             # print('self.particles[self.rlnCoordinate()].min()', (self.particles[self.rlnCoordinate()]).min())
             # print('self.particles[self.rlnCoordinate()].mean()', (self.particles[self.rlnCoordinate()]).mean())
             if self.isRELION5():
-                n = self.tomogram.shape[self.viewaxis]
+                n = self.max_slice_index()
                 a = (self.particles[self.rlnCenteredCoordinateAngst()] / 10 + n / 2)
-                nearness = np.abs(a - self.i)
+                nearness = np.abs(a - self.slice_index())
             else:
-                nearness = np.abs(self.particles[self.rlnCoordinate()] * scale - self.i)
+                nearness = np.abs(self.particles[self.rlnCoordinate()] * scale - self.slice_index())
             those_near_slice = nearness <= hownear
             return those_in_tomogram & those_near_slice
         except KeyError as err:
@@ -736,15 +757,15 @@ class Stratify:
             pointlist[self.i] = [point]
 
     def change_slice(self, i: int):
-        n = self.tomogram.shape[self.viewaxis]
+        n = self.max_slice_index()
         if i < 0:
             i += n
         if not 0 <= i < n:
             return
-        self.i = i
+        self.ijk[self.viewaxis] = i
         self.draw_slice()
         w, h, d = self.tomogram.shape
-        # self.inform(f'Slice {self.i}/{(w, h, d)[self.viewaxis]}')
+        # self.inform(f'Slice {i}/{(w, h, d)[self.viewaxis]}')
         self.draw_model()
         self.draw_ellipse()
         self.draw_cell_axis_point()
@@ -765,9 +786,6 @@ class Stratify:
                 self.viewaxis += 1
         self.viewaxis %= 3
 
-        # self.i = int(np.clip(self.i, 0, self.tomogram.shape[self.viewaxis] - 1))
-        self.i = self.tomogram.shape[self.viewaxis] // 2 // self.istep * self.istep
-
         self.reshape_window()
         self.draw_slice()
         self.draw_model()
@@ -785,7 +803,7 @@ class Stratify:
         # self.tomogram = self.tomogram.transpose(axes)
         self.tomogram = np.rot90(self.tomogram, axes=axes)
         self.reshape_window()
-        self.i %= (n := self.tomogram.shape[self.viewaxis])
+        self.i %= (n := self.max_slice_index())
         self.draw_slice()
         self.draw_model()
         self.draw_particles()
@@ -916,17 +934,23 @@ class Stratify:
         return mag(c2c0 - c2c1)
 
     def increment_slice(self):
-        n = self.tomogram.shape[self.viewaxis]
-        if self.i == n - 1: return
-        self.change_slice(self.i + self.istep)
+        n = self.max_slice_index()
+        if self.slice_index() == n - 1: return
+        self.change_slice(self.slice_index() + self.istep)
         self.draw_model()
         self.draw_particles()
     
     def decrement_slice(self):
-        if self.i == 0: return
-        self.change_slice(self.i - self.istep)
+        if self.slice_index() == 0: return
+        self.change_slice(self.slice_index() - self.istep)
         self.draw_model()
         self.draw_particles()
+
+    def slice_index(self) -> int:
+        return self.ijk[self.viewaxis]
+
+    def max_slice_index(self) -> int:
+        return self.tomogram.shape[self.viewaxis]
 
     def onkeydown(self, event):
         if event.key != 'q':
@@ -1092,8 +1116,8 @@ class Stratify:
 
     def remove_point(self, upper_or_lower: int):
         pointlist = self.pertomopointlists[self.tn][upper_or_lower]
-        if self.i in pointlist and pointlist[self.i]:
-            pointlist[self.i].pop()
+        if self.slice_index() in pointlist and pointlist[self.slice_index()]:
+            pointlist[self.slice_index()].pop()
         self.update_model()
 
     def switch_tomogram(self, increment: int):
@@ -1166,7 +1190,7 @@ class Stratify:
         v, c = vc
         u = np.array((1, 0, 0))
         uxv = np.cross(u, v)
-        h1 = self.i
+        h1 = self.slice_index()
         h2 = np.dot(v, c)
         uv = np.dot(u, v)
         c1 = (h1 - h2 * uv) / (1 - uv ** 2)
@@ -1177,7 +1201,7 @@ class Stratify:
         x = (np.linspace(0, h, 2)[:,None] - b[1]) / a[1]
         y = a * x + b
         assert np.allclose(np.array((y[0,0], y[0,1], y[1,0], y[1,1])),
-                           np.array((self.i,    0.0, self.i,      h)))
+                           np.array((self.slice_index(),    0.0, self.slice_index(),      h)))
         artist.set_data(y[:,(1,2)].T)
 
     def undraw_plane_intersection(self, artist: artist.Artist):
