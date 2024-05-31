@@ -11,6 +11,7 @@ import glob
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import matplotlib.patheffects as pe
+import matplotlib.artist as artist
 import PyQt5
 import numpy as np
 import mrcfile
@@ -32,6 +33,7 @@ RMB = mpl.backend_bases.MouseButton(3)
 YX, ZX, ZY = range(3)
 
 ELLIPSE_VIEW = YX
+SIDE_VIEWS = (ZX, ZY)
 
 def normalised(v: np.ndarray) -> np.ndarray:
     return v / mag(v)
@@ -67,17 +69,21 @@ class Stratify:
         self.fig.canvas.manager.window.move(200, 200)
         self.viewaxis = 0
         self.load_tomogram(self.tomograms[0])
-        self.draw_title()
         self.init_models()
         self.init_artists(viewaxis=0)
+        self.draw_title()
         self.init_interaction()
+        self.init_modes()
         self.draw_particles()
         self.draw_model()
         self.draw_ellipse()
         self.draw_cell_axis_point()
-        self.ELLIPSE_MODE = False
         self.draw_ellipse_control_points()
         self.reshape_window()
+
+    def init_modes(self, ellipse_mode = False, surface_mode = False):
+        self.ELLIPSE_MODE = ellipse_mode
+        self.SURFACE_MODE = surface_mode
 
     def draw_title(self):
         w, h = self.figsize()
@@ -87,7 +93,10 @@ class Stratify:
             print(err)
             y = 1.0
         self.fig.gca().set_title(self.tn, color='white', loc='center', y=y,
-                                 verticalalignment='top', path_effects=[pe.withStroke(linewidth=4, foreground='black')])
+                                 verticalalignment='top',
+                                 zorder=100,  # Draw title last
+                                              # (assuming there are fewer than 100 other things to draw)
+                                 path_effects=[pe.withStroke(linewidth=4, foreground='black')])
 
     # Methods for notifying the user.
 
@@ -409,28 +418,30 @@ class Stratify:
         ax.set_ylabel(ylabel)
         hi = self.continuous_cmap(1.0)
     
-        # Lines
+        # Surface Mode
         self.plane_intersections = ax.plot([], [],
                                            [], [], linestyle='-', color=hi)
-        # Control points
         self.markers = (*ax.plot([], [], marker='^', markersize=8, linestyle='', color=hi),
                         *ax.plot([], [], marker='v', markersize=8, linestyle='', color=hi))
+
         # Particles
-        self.scatter = ax.scatter([], [], marker='o', s=100, color='white', linewidths=1)
-        # Text
+        self.scatter = ax.scatter([], [], marker='o', s=100, color='white', linewidths=1, label='Particles')
+        # https://matplotlib.org/stable/gallery/lines_bars_and_markers/scatter_with_legend.html
+        ax.legend(handles=[self.scatter], loc='upper right')
+
+        # General display
         self.mouse_text = ax.text(0, 0, '', color='lime')
         self.text = ax.text(w, h, '', color='lime', horizontalalignment='right')
-        # Display the viewaxis in the upper right corner
-        # w, h, d = self.tomogram.shape
-        print('wh', w, h)
-        self.axes_text = ax.text(x=w - 40, y=40, s=f'{xlabel}{ylabel}',
+
+        # Display the viewaxis in the lower right corner
+        self.axes_text = ax.text(x=w - 40, y=h - 40, s=f'{xlabel}{ylabel}',
                                  fontsize=12, color='white',
                                 #  transform=ax.transAxes,
                                 #  horizontalalignment='right', verticalalignment='top',
                                  path_effects=[pe.withStroke(linewidth=4, foreground='black')])
         w, h = self.canvas_size(self.viewaxis, self.tomogram.shape)
 
-        # Ellipse models
+        # Ellipse model
         self.ellipse_line,                = ax.plot([], [], 'r-')
         self.ellipse_center,              = ax.plot([], [], 'r+')
         self.ellipse_control_points_line, = ax.plot([], [], marker='o', linestyle='', color='blue')
@@ -507,16 +518,18 @@ class Stratify:
         assert xyz.shape == (3, N)
         return xyz
 
-    def draw_points(self, points, artist):
+    def draw_points(self, points: dict[int, np.ndarray], artist: artist.Artist):
         # Only draw points in ZY view
         if self.viewaxis != ZY \
         or self.i not in points \
         or not points[self.i]:
-            artist.set_data((), ())
-            return
+            return self.undraw_points(artist)
 
         xy = np.array(points[self.i]).T
         artist.set_data(xy[0], xy[1])
+
+    def undraw_points(self, artist: artist.Artist):
+        artist.set_data((), ())
 
     def draw_particles(self, *, LATTICE=False, COLOR_RANDOMLY=False):
 
@@ -564,7 +577,7 @@ class Stratify:
         # Colour scatter points
         if COLOR_RANDOMLY:
             self.scatter.set_color(self.random_colors(N))
-        elif 'particles' in self.data and 'rlnClassNumber' in self.particles:
+        elif self.particlesAreClassified():
             i = self.particles[these]['rlnClassNumber'] - 1
             colors = self.discrete_cmap(i % len(self.discrete_cmap.colors))
             self.scatter.set_color(colors)
@@ -595,6 +608,10 @@ class Stratify:
             colors[:,3] = np.clip(1 - x / renderlimit, 0, 1)
             self.scatter.set_color((0, 0, 0, 0))
             self.scatter.set_edgecolor(colors)
+
+    def particlesAreClassified(self):
+        assert 'particles' in self.data
+        return 'rlnClassNumber' in self.particles
 
     def random_colors(self, N):
         return np.clip(np.random.randn(N, 3) / 3 + 0.5, 0, 1)
@@ -844,9 +861,15 @@ class Stratify:
         self.draw_plane_intersection(self.current_model[1], self.plane_intersections[1])
         self.draw_overlay()
 
+    def undraw_model(self):
+        self.undraw_points(self.markers[0])
+        self.undraw_points(self.markers[1])
+        self.undraw_plane_intersection(self.plane_intersections[0])
+        self.undraw_plane_intersection(self.plane_intersections[1])
+        self.undraw_overlay()
+
     def draw_overlay(self):
-        img = self.slice_tomogram()
-        w, h = img.shape
+        h, w = self.canvas_size(self.viewaxis, self.tomogram.shape)
         if self.current_model[0] is None \
         or self.current_model[1] is None \
         or self.viewaxis != ZY:
@@ -860,6 +883,11 @@ class Stratify:
         prox = self.surface_proximity(xyz, self.tn)
         self.overlay.set_alpha(0.2)
         self.overlay.set_data(1 - prox.T * nanometers / 50)
+
+    def undraw_overlay(self):
+        h, w = self.canvas_size(self.viewaxis, self.tomogram.shape)
+        self.overlay.set_data(np.zeros((h, w)))
+        self.overlay.set_alpha(0)
 
     def surface_proximity(self, xyz, tn):
         ''' How close (in px) to the lamella surface are the particles?
@@ -957,8 +985,10 @@ class Stratify:
                 self.display_depth_histogram()
             case 'ctrl+s':
                 self.save()
-            case 'e':  # Go to ellipse view
+            case 'e':
                 self.toggle_ellipse_mode()
+            case 's':
+                self.toggle_surface_mode()
             case ' ':
                 self.summarise()
             case 'shift':
@@ -977,10 +1007,20 @@ class Stratify:
         print(f"{self.ELLIPSE_MODE and 'Activating' or 'Deactivating'} Ellipse Mode.")
         if self.ELLIPSE_MODE:
             if self.viewaxis != ELLIPSE_VIEW:
-                self.change_viewaxis(ELLIPSE_VIEW)
+                self.change_viewaxis(ELLIPSE_VIEW)  # Go to ellipse view
             self.draw_ellipse()
             self.draw_cell_axis_point()
             self.draw_ellipse_control_points()
+
+    def toggle_surface_mode(self):
+        self.SURFACE_MODE = not self.SURFACE_MODE
+        print(f"{self.SURFACE_MODE and 'Activating' or 'Deactivating'} Surface Mode.")
+        if self.SURFACE_MODE:
+            if self.viewaxis != ZY:
+                self.change_viewaxis(ZY)
+            self.draw_model()
+        else:
+            self.undraw_model()
 
     def summarise(self):
         ''' Print information for models in this tomogram.
@@ -1119,11 +1159,10 @@ class Stratify:
         fig.gca().hist(particles['Depth'], bins=N // 25)
         plt.show()
 
-    def draw_plane_intersection(self, vc, artist):
+    def draw_plane_intersection(self, vc: tuple[np.ndarray, np.ndarray], artist: artist.Artist):
         # https://en.wikipedia.org/wiki/Plane–plane_intersection
         if self.viewaxis != 2 or vc is None:
-            artist.set_data((), ())
-            return
+            return self.undraw_plane_intersection(artist)
         v, c = vc
         u = np.array((1, 0, 0))
         uxv = np.cross(u, v)
@@ -1140,6 +1179,9 @@ class Stratify:
         assert np.allclose(np.array((y[0,0], y[0,1], y[1,0], y[1,1])),
                            np.array((self.i,    0.0, self.i,      h)))
         artist.set_data(y[:,(1,2)].T)
+
+    def undraw_plane_intersection(self, artist: artist.Artist):
+        artist.set_data((), ())
 
     @staticmethod
     def fit_line(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
