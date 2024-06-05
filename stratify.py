@@ -398,9 +398,8 @@ class Stratify:
         self.viewaxis = viewaxis
         assert self.viewaxis in range(3)
         self.istep = istep
-        self.ijk = list(self.tomogram.shape[i] // 2 // self.istep * self.istep
-                         for i in range(3))
-                         # Center to the nearest step
+        self.ijk = list(self.tomogram.shape[i] // 2 // self.istep * self.istep for i in range(3))
+                        # Center to the nearest step
         img = self.slice_tomogram()
         assert self.canvas_size(self.viewaxis, self.tomogram.shape) \
             == tuple(reversed(img.shape))
@@ -886,19 +885,16 @@ class Stratify:
 
     def draw_overlay(self):
         h, w = self.canvas_size(self.viewaxis, self.tomogram.shape)
-        if self.current_model[0] is None \
-        or self.current_model[1] is None \
+        if any(thing is None for thing in self.current_model) \
         or self.viewaxis != ZY:
-            self.overlay.set_data(np.zeros((h, w)))
-            self.overlay.set_alpha(0)
-            return
+            return self.undraw_overlay()
         yz = np.array(np.meshgrid(np.arange(h), np.arange(w))).T
-        x = np.full((h, w, 1), self.i)
+        x = np.full((h, w, 1), self.slice_index())
         xyz = np.dstack((x, yz))
         nanometers = self.tomogram_angpix / 10
         prox = self.surface_proximity(xyz, self.tn)
-        self.overlay.set_alpha(0.2)
         self.overlay.set_data(1 - prox.T * nanometers / 50)
+        self.overlay.set_alpha(0.2)
 
     def undraw_overlay(self):
         h, w = self.canvas_size(self.viewaxis, self.tomogram.shape)
