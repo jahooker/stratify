@@ -19,6 +19,7 @@ import starfile
 import pandas as pd
 import itertools
 from typing import Optional
+import time
 
 if pd.__version__ == '2.1.0':
     raise Exception(f'This version of pandas ({pd.__version__})'
@@ -26,8 +27,7 @@ if pd.__version__ == '2.1.0':
 
 np.seterr(invalid='raise')
 
-LMB = mpl.backend_bases.MouseButton(1)
-RMB = mpl.backend_bases.MouseButton(3)
+LMB, MMB, RMB = (mpl.backend_bases.MouseButton(i) for i in range(1, 4))
 
 # ZYX
 YX, ZX, ZY = range(3)
@@ -709,6 +709,9 @@ class Stratify:
                     self.add_point(self.slice_index(), p, pl0)
                     self.draw_points(pl0, self.markers[0])
 
+            case mpl.backend_bases.MouseButton(2):  # MMB
+                self.scroll()
+
             case mpl.backend_bases.MouseButton(3):  # RMB
                 if self.viewaxis == ZY and self.SURFACE_MODE:
                     self.add_point(self.slice_index(), p, pl1)
@@ -1237,6 +1240,13 @@ class Stratify:
         up = np.array((0, 0, 1))
         normal *= np.sign(np.dot(normal, up))  # Make normal point "up"
         return normal.reshape(3), centroid.reshape(3)
+
+    def scroll(self):
+        for i in range(self.max_slice_index()):
+            time.sleep(0.010)
+            self.change_slice(i)
+            self.draw_particles()
+            self.fig.canvas.flush_events()
 
     def execute(self):
         plt.ion()
