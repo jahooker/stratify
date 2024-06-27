@@ -45,6 +45,8 @@ class Stratify:
 
     help = __doc__
 
+    damage_layer_nm = 50  # 50 nm
+
     recognised_tomogram_suffixes = ['mrc', 'rec']
 
     continuous_cmap = plt.get_cmap('viridis')  # To indicate e.g. FIB damage
@@ -75,6 +77,7 @@ class Stratify:
         self.init_interaction()
         self.init_modes()
         self.draw_particles()
+        self.update_model()
         self.draw_model()
         self.draw_ellipse()
         self.draw_cell_axis_point()
@@ -852,7 +855,8 @@ class Stratify:
     @staticmethod
     def tilt(plane):
         n, _ = plane
-        return np.arccos(np.abs(np.dot(n, np.array((0, 0, 1)))))
+        up = np.array((0, 0, 1))
+        return np.arccos(np.abs(np.dot(n, up)))
 
     def summarise_lamella(self):
         a, b = map(lambda x: None if x is None else self.tilt(x), self.current_model)
@@ -873,6 +877,7 @@ class Stratify:
                 print(f'Bottom surface of lamella is tilted by {np.degrees(b):.1f}°')
 
     def draw_model(self):
+        if not self.SURFACE_MODE: return
         self.draw_points(self.pertomopointlists[self.tn][0], self.markers[0])
         self.draw_points(self.pertomopointlists[self.tn][1], self.markers[1])
         self.draw_plane_intersection(self.current_model[0], self.plane_intersections[0])
@@ -888,6 +893,7 @@ class Stratify:
 
     def draw_overlay(self):
         h, w = self.canvas_size(self.viewaxis, self.tomogram.shape)
+        self.overlay.set_extent((0 - 0.5, h - 0.5, w - 0.5, 0 - 0.5))
         if any(thing is None for thing in self.current_model) \
         or self.viewaxis != ZY:
             return self.undraw_overlay()
@@ -896,13 +902,15 @@ class Stratify:
         xyz = np.dstack((x, yz))
         nanometers = self.tomogram_angpix / 10
         prox = self.surface_proximity(xyz, self.tn)
-        self.overlay.set_data(1 - prox.T * nanometers / 50)
+        data = 1.0 - prox.T * nanometers / self.damage_layer_nm
+        assert data.max() <= 1.0
+        self.overlay.set_data(data)
         self.overlay.set_alpha(0.2)
 
     def undraw_overlay(self):
         h, w = self.canvas_size(self.viewaxis, self.tomogram.shape)
         self.overlay.set_data(np.zeros((h, w)))
-        self.overlay.set_alpha(0)
+        self.overlay.set_alpha(0.0)
 
     def surface_proximity(self, xyz, tn):
         ''' How close (in px) to the lamella surface are the particles?
@@ -912,10 +920,10 @@ class Stratify:
         model = self.pertomomodels[tn]
         if model[0] is not None:
             n0, c0 = model[0]
-            d0 = np.dot(xyz - c0, n0)
+            d0 = np.abs(np.dot(xyz - c0, n0))
         if model[1] is not None:
             n1, c1 = model[1]
-            d1 = np.dot(c1 - xyz, n1)
+            d1 = np.abs(np.dot(xyz - c1, n1))
         return np.minimum(d0, d1)
 
     def lamella_thickness(self):
