@@ -27,10 +27,10 @@ if pd.__version__ == '2.1.0':
 
 np.seterr(invalid='raise')
 
-LMB, MMB, RMB = (mpl.backend_bases.MouseButton(i) for i in range(1, 4))
+LMB, MMB, RMB = map(mpl.backend_bases.MouseButton, (1, 2, 3))
 
 # ZYX
-YX, ZX, ZY = range(3)
+YX, ZX, ZY = 0, 1, 2
 
 ELLIPSE_VIEW = YX
 SIDE_VIEWS = (ZX, ZY)
@@ -43,9 +43,7 @@ def mag(v):
 
 class Stratify:
 
-    help = __doc__
-
-    damage_layer_nm = 50  # 50 nm
+    damage_layer_nm = 50
 
     recognised_tomogram_suffixes = ['mrc', 'rec']
 
@@ -83,6 +81,7 @@ class Stratify:
         self.draw_cell_axis_point()
         self.draw_ellipse_control_points()
         self.reshape_window()
+        self.PARTICLE_INDEX = None
 
     def init_modes(self, ellipse_mode = False, surface_mode = False):
         self.ELLIPSE_MODE = ellipse_mode
@@ -132,7 +131,7 @@ class Stratify:
         return (2 * C * D - B * E) / discriminant, \
                (2 * A * E - B * D) / discriminant
 
-    def fit_ellipse(self, i=None):
+    def fit_ellipse(self, i: Optional[int] = None):
 
         i = self.slice_index() if i is None else i
         ctrl_pts = self.get_ellipse_control_points(i)
@@ -359,11 +358,10 @@ class Stratify:
 
     def particles_in_current_tomogram(self):
         if self.data:
+            tomoname = self.data['particles'][self.TomoNameKey].copy()
             if self.isRELION5():
-                tomoname = self.data['particles'][self.TomoNameKey]
-                return tomoname.apply(lambda tn: f'rec_{tn}.mrc') == os.path.basename(self.tn)
-            else:
-                return self.data['particles'][self.TomoNameKey] == self.tn
+                tomoname = tomoname.apply(lambda tn: f'rec_{tn}.mrc')
+            return tomoname == os.path.basename(self.tn)
 
     def fn2tn(self, fn, suffix='mrc'):
         return fn.split('/')[-1].removesuffix(f'.{suffix}')
@@ -396,6 +394,7 @@ class Stratify:
         self.draw_ellipse()
         self.draw_cell_axis_point()
         self.draw_ellipse_control_points()
+        self.focus.set_offsets(np.array(()).reshape(0, 2))  # TODO Hide, rather than just set empty offsets.
 
     def init_artists(self, viewaxis: int = 2, istep: int = 1):
         self.viewaxis = viewaxis
@@ -430,6 +429,7 @@ class Stratify:
 
         # Particles
         self.scatter = ax.scatter([], [], marker='o', s=100, color='white', linewidths=1, label='Particles')
+        self.focus = ax.scatter([], [], marker='o', s=300, color='red', linewidths=1, facecolors='none')
         # https://matplotlib.org/stable/gallery/lines_bars_and_markers/scatter_with_legend.html
         ax.legend(handles=[self.scatter], loc='upper right')
 
@@ -790,6 +790,7 @@ class Stratify:
         self.viewaxis %= 3
 
         self.reshape_window()
+        self.visit_particle_at_index(self.PARTICLE_INDEX)
         self.draw_slice()
         self.draw_model()
         self.write_viewaxis()
@@ -851,6 +852,27 @@ class Stratify:
                 self.flatten_model()
         self.draw_plane_intersection(self.current_model[0], self.plane_intersections[0])
         self.draw_plane_intersection(self.current_model[1], self.plane_intersections[1])
+
+    def visit_next_particle(self):
+        if self.PARTICLE_INDEX is None: return print('No focus!')
+        self.visit_particle_at_index(self.PARTICLE_INDEX + 1)
+
+    def visit_previous_particle(self):
+        if self.PARTICLE_INDEX is None: return print('No focus!')
+        self.visit_particle_at_index(self.PARTICLE_INDEX - 1)
+
+    def visit_particle_at_index(self, i: int):
+        if i is None:
+            self.focus.set_offsets(np.array(()).reshape(0, 2))
+            return
+        n = self.particles_in_current_tomogram().value_counts().get(True, 0)
+        if not n:
+            return print('No particle to focus on!')
+        i %= n
+        self.PARTICLE_INDEX = i
+        print(f'Focusing on particle #{i+1}')
+        p = self.particle_at_index(i)
+        self.move_view_to_particle(p)
 
     @staticmethod
     def tilt(plane):
@@ -981,6 +1003,13 @@ class Stratify:
                 self.change_slice(-1)
             case 'x':
                 self.change_viewaxis(self.viewaxis + 1)
+            case 'v':
+                # Toggle "particle-viewing mode"
+                self.toggle_particle_viewing_mode()
+            case '>':
+                self.visit_next_particle()
+            case '<':
+                self.visit_previous_particle()
             case 'u':
                 # Remove last upper point added on this slice
                 self.remove_point(0)
@@ -1030,6 +1059,43 @@ class Stratify:
         match event.key:
             case 'shift':
                 self.hide_mouse_text()
+
+    def toggle_particle_viewing_mode(self):
+        self.PARTICLE_INDEX = 0 if self.PARTICLE_INDEX is None else None
+        # Assuming there actually *are* particles.
+        self.visit_particle_at_index(self.PARTICLE_INDEX)
+
+    def current_particle(self):
+        these = self.particles_in_current_tomogram()
+        ptcls = self.particles[these]
+        return ptcls.iloc[self.PARTICLE_INDEX]
+
+    def particle_at_index(self, i: int):
+        these = self.particles_in_current_tomogram()
+        ptcls = self.particles[these]
+        return ptcls.iloc[i]
+
+    def move_view_to_particle(self, p):
+        w, h, d = self.tomogram.shape
+        # xyz = p[self.rlnCenteredCoordinateAngst()] / self.tomogram_angpix + (w, h, d)[self.viewaxis] / 2
+        # print(x)
+        # return
+        keys = self.rlnCenteredCoordinateAngstKeys() if self.isRELION5() else \
+                self.rlnCoordinateKeys()
+        xyz = np.array(tuple(p[keys[i]] for i in range(3)))
+        if self.isRELION5():
+            xyz /= self.tomogram_angpix  # A to px
+            w, h, d = self.tomogram.shape
+            xyz[0] += d / 2
+            xyz[1] += h / 2
+            xyz[2] += w / 2
+        self.change_slice(int(xyz[::-1][self.viewaxis]))# // 5 * 5)
+
+        # Position scatter points
+        ij = ((0,1), (0,2), (1,2))[self.viewaxis]
+        offsets = xyz.reshape(1, 3)[:,ij]
+        self.focus.set_offsets(offsets)
+        self.draw_particles()
 
     def toggle_ellipse_mode(self):
         self.ELLIPSE_MODE = not self.ELLIPSE_MODE
@@ -1270,7 +1336,7 @@ if __name__ == '__main__':
     # exit()
 
     if any(h in sys.argv for h in ('--help', '-h')):
-        print(Stratify.help)
+        print(__doc__)
         exit()
 
     try:
@@ -1283,8 +1349,9 @@ if __name__ == '__main__':
             _, tomogram_directory, *args = sys.argv
             data = {}
         except ValueError:
-            print(Stratify.help)
+            print(__doc__)
             exit()
 
     routine = Stratify(tomogram_directory, data)
     routine.execute()
+
